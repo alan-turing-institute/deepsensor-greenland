@@ -17,6 +17,9 @@ inference:
   every: 200
   seed: 321
   plot: false
+  # Dates for the true/predicted/residual melt maps (if `plot`; hirham5/hirham5zarr
+  # only), each snapped to the nearest predicted date.
+  map_dates: ["2016-06-05", "2016-07-15", "2016-08-25"]
   log_wandb: true # Log this inference to W&B, linked to the training run (run_ref)
   wandb_project: "present-eval"
   wandb_entity: "turing-giant" # null = the training run's entity

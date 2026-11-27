@@ -2,17 +2,21 @@
 
 import logging
 import os
+from collections.abc import Sequence
 from typing import cast
 
+import cartopy.crs as ccrs
 import deepsensor.torch  # noqa: F401
 import geopandas as gpd
 import hydra
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import wandb
 import xarray as xr
 from deepsensor.data.processor import DataProcessor
 from deepsensor.model.pred import Prediction
+from matplotlib.figure import Figure
 from omegaconf import DictConfig
 
 import ds_greenland.utils.data as du
@@ -20,7 +24,12 @@ import ds_greenland.utils.plots as myplt
 from ds_greenland.data import CARRA2DataLoader, HIRHAM5DataLoader, HIRHAM5ZarrDataLoader
 from ds_greenland.utils.config import to_plain
 from ds_greenland.utils.data import context_sampling_with_delta
-from ds_greenland.utils.metrics import compute_grid_metrics
+from ds_greenland.utils.metrics import (
+    compute_grid_metric_maps,
+    compute_grid_metrics,
+    grid_cell_areas,
+    total_mass_gt,
+)
 from ds_greenland.utils.wandb_utils import (
     DATA_PROCESSOR_CONFIG_FILE,
     MODEL_CONFIG_FILE,
@@ -117,6 +126,188 @@ def export_zarr(
     )
 
 
+# Native projection of the (non-zarr) HIRHAM5 grid's x/y coordinates, in metres.
+EPSG_3413 = ccrs.Stereographic(
+    central_latitude=90, central_longitude=-45, true_scale_latitude=70
+)
+
+
+def snap_map_dates(
+    map_dates: Sequence[str],
+    dates: Sequence[np.datetime64] | pd.DatetimeIndex,
+    max_offset_days: float = 3,
+) -> list[pd.Timestamp]:
+    """Snap each requested map date to the nearest predicted date.
+
+    Parameters
+    ----------
+    map_dates : Sequence[str]
+        Requested dates (anything `pandas.Timestamp` parses, e.g.
+        ``"2016-07-15"``).
+    dates : Sequence[numpy.datetime64] or pandas.DatetimeIndex
+        Dates that were predicted.
+    max_offset_days : float, default 3
+        A warning is logged for any requested date more than this many days
+        from its nearest predicted date (e.g. when predicting every n-th
+        day).
+
+    Returns
+    -------
+    list[pandas.Timestamp]
+        The nearest predicted date to each requested date, in the requested
+        order, without duplicates.
+
+    """
+    available = pd.DatetimeIndex(dates)
+    snapped: list[pd.Timestamp] = []
+    for map_date in map_dates:
+        requested = pd.Timestamp(map_date)
+        # Compare calendar days, so "2016-07-15" matches 2016-07-15T12:00
+        # rather than tying with 2016-07-14T12:00.
+        nearest = available[
+            np.abs(available.normalize() - requested.normalize()).argmin()
+        ]
+        if abs(nearest - requested) > pd.Timedelta(days=max_offset_days):
+            logger.warning(
+                "Map date %s: nearest predicted date is %s",
+                requested.date(),
+                nearest,
+            )
+        if nearest not in snapped:
+            snapped.append(nearest)
+    return snapped
+
+
+def to_geographic_grid(
+    da: xr.DataArray, source: str, data_path: str | None = None
+) -> xr.DataArray:
+    """Give gridded HIRHAM5 data its x/y dims back, plus 2D geographic lon/lat.
+
+    The data loaders rename the grids' projected ``x``/``y`` dims to
+    ``lon``/``lat``; this renames them back and attaches the cells' real
+    longitudes/latitudes as 2D ``lon``/``lat`` coordinates, for map plots and
+    cell areas.
+
+    Parameters
+    ----------
+    da : xarray.DataArray
+        Data on the loader's grid, with ``lon``/``lat`` dims that are really
+        x/y.
+    source : {"hirham5zarr", "hirham5"}
+        Data source. For ``"hirham5zarr"``, x/y are grid indices and the
+        lon/lat come from ``coords_only.zarr`` under `data_path`; for
+        ``"hirham5"``, x/y are EPSG:3413 metres, converted to lon/lat.
+    data_path : str or None, default None
+        Directory containing ``coords_only.zarr``; required for
+        ``"hirham5zarr"``.
+
+    Returns
+    -------
+    xarray.DataArray
+        `da` with dims ``x``/``y`` and 2D ``lon``/``lat`` coordinates.
+
+    Raises
+    ------
+    ValueError
+        If `source` is not ``"hirham5zarr"`` or ``"hirham5"``.
+
+    """
+    da = da.rename({"lon": "x", "lat": "y"})
+    if source == "hirham5zarr":
+        coords_ref = xr.open_zarr(
+            os.path.join(cast(str, data_path), "coords_only.zarr")
+        )
+        # x/y are unlabelled dims in coords_only.zarr; label them with the same
+        # 0-based indices the loader's grid uses (as in placement.py).
+        coords_ref = coords_ref.assign_coords(
+            x=np.arange(coords_ref.sizes["x"]), y=np.arange(coords_ref.sizes["y"])
+        ).sel(x=da.x, y=da.y)
+        return da.assign_coords(
+            lon=coords_ref["lon"].compute(), lat=coords_ref["lat"].compute()
+        )
+    if source == "hirham5":
+        x2d, y2d = np.meshgrid(da.x, da.y)
+        pts = ccrs.PlateCarree().transform_points(EPSG_3413, x2d, y2d)
+        return da.assign_coords(
+            lon=(("y", "x"), pts[..., 0]), lat=(("y", "x"), pts[..., 1])
+        )
+    raise ValueError(f"No geographic grid for source {source!r}")
+
+
+def melt_evaluation_figures(
+    mean: xr.DataArray,
+    std: xr.DataArray,
+    truth: xr.DataArray,
+    map_dates: Sequence[str],
+    units: str = "mm w.e. day$^{-1}$",
+) -> tuple[dict[str, Figure], dict[str, float]]:
+    """Map and parity figures of predicted melt against the gridded truth.
+
+    Parameters
+    ----------
+    mean, std, truth : xarray.DataArray
+        Predicted mean and std and ground truth (daily melt, mm w.e.),
+        aligned, with a ``time`` dimension and 2D geographic ``lon``/``lat``
+        coordinates (see `to_geographic_grid`).
+    map_dates : Sequence[str]
+        Dates to map, each snapped to the nearest predicted date (see
+        `snap_map_dates`).
+    units : str, default "mm w.e. day$^{-1}$"
+        Units of the daily values.
+
+    Returns
+    -------
+    figures : dict[str, matplotlib.figure.Figure]
+        ``"metric_maps"`` (per-cell RMSE/MAE/average std), ``"map_<date>"``
+        (true/predicted/residual/std for each snapped date), ``"map_total"``
+        (the same, totalled over all dates) and ``"hexbin"`` (parity plot
+        over every date and cell).
+    totals : dict[str, float]
+        ``"total_gt_true"`` and ``"total_gt_pred"``: melt summed over all
+        dates and cells where the truth is defined, in Gt.
+
+    """
+    cell_area = grid_cell_areas(truth.lon, truth.lat)
+    totals = {
+        "total_gt_true": total_mass_gt(truth, cell_area),
+        "total_gt_pred": total_mass_gt(mean.where(truth.notnull()), cell_area),
+    }
+    times = pd.DatetimeIndex(truth.time.values)
+    period = f"{times[0]:%Y-%m-%d} to {times[-1]:%Y-%m-%d} ({len(times)} dates)"
+
+    figures = {
+        "metric_maps": myplt.grid_metric_maps_plot(
+            compute_grid_metric_maps(mean, std, truth), units=units
+        )
+    }
+    for date in snap_map_dates(map_dates, times):
+        label = f"{date:%Y-%m-%d}"
+        figures[f"map_{label}"] = myplt.comparison_map_plot(
+            truth.sel(time=date),
+            mean.sel(time=date),
+            std.sel(time=date),
+            title=f"Surface melt {label}",
+            units=units,
+            cell_area=cell_area,
+        )
+    figures["map_total"] = myplt.comparison_map_plot(
+        truth,
+        mean,
+        std,
+        title=f"Surface melt total, {period}",
+        units=units,
+        cell_area=cell_area,
+    )
+    figures["hexbin"], _ = myplt.hexbin_parity_plot(
+        truth.values,
+        mean.values,
+        units=units,
+        totals_gt=(totals["total_gt_true"], totals["total_gt_pred"]),
+        title=f"Surface melt, {period}",
+    )
+    return figures, totals
+
+
 @hydra.main(version_base=None, config_path="../configs", config_name="inference")
 def main(config: DictConfig) -> None:
     """Run inference with a trained ConvNP model and export predictions.
@@ -155,14 +346,21 @@ def main(config: DictConfig) -> None:
             locations and, when plotting, of PIT histogram dates.
         plot : bool
             If set, additionally saves an averaged-prediction plot and a PIT
-            histogram plot.
+            histogram plot and, for ``"hirham5"``/``"hirham5zarr"``, the
+            melt figures of `melt_evaluation_figures` (per-cell metric maps,
+            true/predicted/residual/std maps for each of `map_dates` and for
+            the whole period, and a hexbin parity plot) and the true and
+            predicted melt totals in Gt.
+        map_dates : list[str]
+            Dates for the melt maps, each snapped to the nearest predicted
+            date (see `snap_map_dates`).
         log_wandb : bool
             If set, logs this inference as a W&B run in `wandb_project`,
             linked to the training run `run_ref` in both directions (see
             `~ds_greenland.utils.wandb_utils.init_eval_run` and
             `~ds_greenland.utils.wandb_utils.link_eval_run_to_source`): the
             inference settings, RMSE/MAE/mean-std summary metrics, output
-            Zarr path and, if `plot` is set, both plots.
+            Zarr path and, if `plot` is set, the plots and melt totals.
         wandb_project : str
             W&B project for the inference run.
         wandb_entity : str | None
@@ -193,6 +391,7 @@ def main(config: DictConfig) -> None:
     every = inference_config.every
     seed = inference_config.seed
     plot = inference_config.plot
+    map_dates = list(inference_config.map_dates)
     log_wandb = inference_config.log_wandb
     output_dir = inference_config.output_dir
 
@@ -549,6 +748,31 @@ def main(config: DictConfig) -> None:
         fig.savefig(os.path.join(figfolder, f"{fname}_pit_histogram.png"))
         if eval_run is not None:
             eval_run.log({"predictions/pit_histogram": wandb.Image(fig)})
+
+        # Melt maps, parity plot and Gt totals (HIRHAM5 grids only: they need
+        # each cell's geographic lon/lat).
+        if source in ("hirham5", "hirham5zarr"):
+            mean_geo, std_geo, truth_geo = (
+                to_geographic_grid(da, source, config["data"]["data_path"])
+                for da in (
+                    pred_aligned["mean"],
+                    pred_aligned["std"],
+                    truth_aligned,
+                )
+            )
+            figures, totals = melt_evaluation_figures(
+                mean_geo, std_geo, truth_geo, map_dates
+            )
+            logger.info("Melt totals (Gt): %s", totals)
+            for name, fig in figures.items():
+                fig.savefig(os.path.join(figfolder, f"{fname}_{name}.png"))
+                if eval_run is not None:
+                    eval_run.log({f"predictions/{name}": wandb.Image(fig)})
+                plt.close(fig)
+            if eval_run is not None:
+                eval_run.summary.update(
+                    {f"{date_split}/{k}/{target_var}": v for k, v in totals.items()}
+                )
 
     if eval_run is not None:
         link_eval_run_to_source(run_ref, eval_run, job_type="inference")

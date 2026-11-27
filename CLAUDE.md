@@ -118,7 +118,13 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   computing RMSE/MAE/mean std against the gridded truth (`utils/metrics.py`'s
   `compute_grid_metrics`, same definitions as `placement_eval.py`) and, if
   `inference.log_wandb`, logging them (plus plots) to a linked W&B evaluation run in
-  `inference.wandb_project`.
+  `inference.wandb_project`. With `inference.plot` on a HIRHAM5 source it also builds
+  the melt figures (`melt_evaluation_figures`: per-cell RMSE/MAE/std maps,
+  true/predicted/residual/std maps for each of `inference.map_dates` — snapped to the
+  nearest predicted calendar day by `snap_map_dates` — and for the whole period, and a
+  hexbin parity plot) plus true/predicted melt totals in Gt; `to_geographic_grid` first
+  renames the loader's `lon`/`lat` dims back to `x`/`y` and attaches real 2D lon/lat
+  (from `coords_only.zarr` for `hirham5zarr`, from EPSG:3413 for `hirham5`).
 - **`placement.py`**: loads a trained model from a W&B run, then runs DeepSensor's
   `GreedyAlgorithm` with a chosen acquisition function (`ContextDist`, `Stddev`,
   `MeanMarginalEntropy`, `OracleRMSE`, ...) to propose new sensor locations, saving results and a
@@ -195,9 +201,17 @@ loads the same script to show the first figure, without the picker.
 ### Plotting & metrics (`utils/plots.py`, `utils/metrics.py`)
 
 `utils/plots.py` holds all matplotlib/cartopy figure-building code (prediction maps, PIT
-histograms, new-placement maps in both lon/lat and native x/y grids). `utils/metrics.py` has
-`compute_pit_bernoulli_gamma`, the PIT calculation for the zero-inflated Bernoulli-Gamma
-predictive distribution used to evaluate precipitation-like targets.
+histograms, new-placement maps in both lon/lat and native x/y grids). Its Greenland map
+figures — `grid_metric_maps_plot` (per-cell RMSE/MAE/average std), `comparison_map_plot`
+(true/predicted/residual/std) and `hexbin_parity_plot` — follow MeltEmulation's
+`eval_model.py` (colour limits from the data's range unless fixed, black high-count hexbins)
+and draw each panel with `plot_greenland_only`, which needs 2D geographic `lon`/`lat`
+coordinates. `utils/metrics.py` has `compute_pit_bernoulli_gamma`, the PIT calculation for
+the zero-inflated Bernoulli-Gamma predictive distribution used to evaluate
+precipitation-like targets, `compute_grid_metrics`/`compute_grid_metric_maps` (summary and
+per-cell skill against the gridded truth), and `grid_cell_areas`/`total_mass_gt`/
+`melt_extent_km2` (cell areas from 2D lon/lat, melt in Gt and melt extent in km², assuming
+melt in mm w.e. per day).
 
 ### Configuration
 
