@@ -83,6 +83,61 @@ class TestToGeographicGrid:
             inf.to_geographic_grid(_loader_grid([0.0, 1.0], [0.0, 1.0]), "carra2")
 
 
+def _param_grid(value):
+    """Build a (time, lat, lon) prediction field, NaN at one point (no prediction)."""
+    data = np.full((2, 2, 3), value, dtype=float)
+    data[0, 0, 0] = np.nan
+    return xr.DataArray(
+        data,
+        coords={"time": [0, 1], "lat": [0, 1], "lon": [0, 1, 2]},
+        dims=("time", "lat", "lon"),
+    )
+
+
+class TestPredictiveDraws:
+    def test_bernoulli_gamma_draws_on_the_prediction_grid(self):
+        pred = xr.Dataset(
+            {
+                "mixture_probs_0": _param_grid(0.0),  # never zero
+                "k": _param_grid(2.0),
+                "scale": _param_grid(1.0),
+            }
+        )
+
+        draws = inf.predictive_draws(pred, "bernoulli-gamma")
+
+        assert draws is not None
+        assert draws.dims == ("time", "lat", "lon")
+        assert np.isnan(draws[0, 0, 0])  # no prediction there
+        values = draws.values[~np.isnan(draws.values)]
+        assert values.size == 11
+        assert np.all(values > 0)
+
+    def test_mdn_zigamma_uses_every_component(self):
+        pred = xr.Dataset(
+            {
+                "mixture_probs_0": _param_grid(1.0),  # always zero
+                **{
+                    f"slab_{p}_{i}": _param_grid(v)
+                    for i in range(2)
+                    for p, v in (("probs", 0.5), ("k", 2.0), ("scale", 1.0))
+                },
+            }
+        )
+
+        draws = inf.predictive_draws(pred, "mdn-zigamma", n_slab_components=2)
+
+        assert draws is not None
+        np.testing.assert_array_equal(draws.values[~np.isnan(draws.values)], 0.0)
+
+    def test_mdn_zigamma_needs_the_number_of_components(self):
+        with pytest.raises(ValueError, match="n_slab_components"):
+            inf.predictive_draws(xr.Dataset(), "mdn-zigamma")
+
+    def test_other_likelihoods_give_none(self):
+        assert inf.predictive_draws(xr.Dataset(), "het") is None
+
+
 class TestMeltEvaluationFigures:
     @pytest.fixture
     def fields(self):
@@ -117,4 +172,14 @@ class TestMeltEvaluationFigures:
         # Predicted melt is twice the truth everywhere the truth is defined.
         assert totals["total_gt_true"] > 0
         assert totals["total_gt_pred"] == pytest.approx(2 * totals["total_gt_true"])
+        plt.close("all")
+
+    def test_qq_plot_only_with_draws(self, fields):
+        mean, std, truth = fields
+
+        figures, _ = inf.melt_evaluation_figures(
+            mean, std, truth, ["2016-07-15"], draws=mean
+        )
+
+        assert list(figures)[-1] == "qq"
         plt.close("all")

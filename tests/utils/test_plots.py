@@ -11,6 +11,7 @@ from ds_greenland.utils.plots import (
     grid_metric_maps_plot,
     hexbin_parity_plot,
     plot_greenland_only,
+    qq_plot,
 )
 
 
@@ -208,6 +209,50 @@ class TestComparisonMapPlot:
         assert _first_mesh(fig.axes[0]).get_clim() == (0, 29)
         assert _first_mesh(fig.axes[1]).get_clim() == (10, 39)
         assert len(fig.axes) == 4 + 4  # maps + true, pred, residual, std bars
+        plt.close(fig)
+
+
+class TestQQPlot:
+    @staticmethod
+    def _points(ax):
+        x, y = ax.lines[0].get_data()
+        return np.asarray(x), np.asarray(y)
+
+    def test_same_distribution_lies_on_the_one_to_one_line(self):
+        true = np.random.default_rng(0).gamma(1.0, 3.0, 10_000)
+        shuffled = np.random.default_rng(1).permutation(true)  # unpaired
+
+        fig, ax = qq_plot(true, shuffled)
+
+        x, y = self._points(ax)
+        np.testing.assert_allclose(x, y)
+        plt.close(fig)
+
+    def test_damped_predictions_fall_below_the_line(self):
+        true = np.linspace(0, 10, 1_001)
+
+        fig, ax = qq_plot(true, true / 2)
+
+        x, y = self._points(ax)
+        assert np.all(y[1:] < x[1:])
+        assert [t.get_text() for t in ax.texts] == ["99.0%", "99.9%"]
+        plt.close(fig)
+
+    def test_skips_nans_and_allows_different_sizes(self):
+        fig, ax = qq_plot([0.0, 1.0, np.nan], [0.0, 0.5, 1.0, np.nan])
+
+        x, y = self._points(ax)
+        assert not np.isnan(x).any()
+        assert not np.isnan(y).any()
+        plt.close(fig)
+
+    def test_labels_and_title(self):
+        fig, ax = qq_plot(
+            [0.0, 1.0], [0.0, 1.0], units="mm", title="2016", pred_label="Draws"
+        )
+        assert ax.get_xlabel() == "True quantiles (mm)"
+        assert ax.get_ylabel() == "Draws quantiles (mm)"
+        assert ax.get_title() == "2016"
         plt.close(fig)
 
 

@@ -134,6 +134,52 @@ def compute_pit_zigamma_mixture(
     return pit
 
 
+def sample_zigamma_mixture(
+    p_zero: NDArray[np.floating],
+    pi: NDArray[np.floating],
+    k: NDArray[np.floating],
+    scale: NDArray[np.floating],
+    seed: int | None = 42,
+) -> NDArray[np.float64]:
+    """Draw one value per point from a zero-inflated ``K``-component Gamma mixture.
+
+    The predictive distribution of `compute_pit_zigamma_mixture`: each value is
+    zero with probability `p_zero`, and otherwise drawn from the Gamma
+    component chosen with probabilities `pi`. With ``K=1`` (``pi`` identically
+    ``1``) this is the Bernoulli-Gamma distribution of
+    `compute_pit_bernoulli_gamma`.
+
+    Parameters
+    ----------
+    p_zero : NDArray[np.floating]
+        Predicted probability mass at zero, ``P(Y=0)``, shape ``(N,)``.
+    pi : NDArray[np.floating]
+        Mixture weights for each of the ``K`` Gamma components, shape
+        ``(K, N)``, summing to ``1`` along axis ``0``.
+    k : NDArray[np.floating]
+        Gamma shape parameter of each component, shape ``(K, N)``.
+    scale : NDArray[np.floating]
+        Gamma scale parameter of each component, shape ``(K, N)``.
+    seed : int or None, default=42
+        Seed for the random number generator.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        One draw per point, shape ``(N,)``.
+
+    """
+    rng = np.random.default_rng(seed)
+    n = p_zero.shape[0]
+    # Pick each point's component: the first whose cumulative weight reaches
+    # a uniform draw (clipped, as float32 weights can sum to just under 1).
+    u = rng.random(n)
+    component = np.minimum((u > np.cumsum(pi, axis=0)).sum(axis=0), pi.shape[0] - 1)
+    points = np.arange(n)
+    slab = rng.gamma(k[component, points], scale[component, points])
+    return np.where(rng.random(n) < p_zero, 0.0, slab)
+
+
 def compute_grid_metrics(
     mean: xr.DataArray, std: xr.DataArray, truth: xr.DataArray
 ) -> dict[str, float]:

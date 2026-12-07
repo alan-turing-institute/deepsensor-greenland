@@ -9,6 +9,7 @@ from ds_greenland.utils.metrics import (
     compute_pit_zigamma_mixture,
     grid_cell_areas,
     melt_extent_km2,
+    sample_zigamma_mixture,
     total_mass_gt,
 )
 
@@ -126,6 +127,61 @@ class TestComputePitZigammaMixture:
         pit = compute_pit_zigamma_mixture(true, p_zero, pi, k, scale, seed=42)
         assert np.all(pit >= 0)
         assert np.all(pit <= 1)
+
+
+class TestSampleZigammaMixture:
+    N = 200_000
+
+    def test_zero_fraction_matches_p_zero(self):
+        p_zero = np.full(self.N, 0.3)
+        ones = np.ones((1, self.N))
+
+        draws = sample_zigamma_mixture(p_zero, ones, 2 * ones, ones, seed=0)
+
+        assert np.mean(draws == 0) == pytest.approx(0.3, abs=0.01)
+
+    def test_mean_matches_the_mixture(self):
+        # Mean = (1 - p_zero) * sum_k pi_k * k_k * scale_k = 0.5 * (0.25 * 2 + 0.75 * 10)
+        p_zero = np.full(self.N, 0.5)
+        pi = np.array([[0.25], [0.75]]) * np.ones((2, self.N))
+        k = np.array([[2.0], [10.0]]) * np.ones((2, self.N))
+
+        draws = sample_zigamma_mixture(p_zero, pi, k, np.ones((2, self.N)), seed=0)
+
+        assert draws.mean() == pytest.approx(0.5 * (0.25 * 2 + 0.75 * 10), rel=0.02)
+
+    def test_only_components_with_weight_are_drawn(self):
+        # All weight on a component with tiny values; none from the huge one.
+        pi = np.array([[1.0], [0.0]]) * np.ones((2, 1000))
+        k = np.array([[1.0], [1e6]]) * np.ones((2, 1000))
+
+        draws = sample_zigamma_mixture(
+            np.zeros(1000), pi, k, np.full((2, 1000), 1e-3), seed=0
+        )
+
+        assert draws.max() < 1.0
+
+    def test_float32_weights_summing_below_one_stay_in_range(self):
+        pi = np.array([[0.4], [0.5999999]], dtype=np.float32) * np.ones((2, 1000))
+        assert pi[:, 0].sum() < 1.0
+
+        draws = sample_zigamma_mixture(
+            np.zeros(1000), pi, np.ones((2, 1000)), np.ones((2, 1000)), seed=0
+        )
+
+        assert draws.shape == (1000,)
+
+    def test_seed_is_reproducible(self):
+        args = (
+            np.full(100, 0.5),
+            np.ones((1, 100)),
+            np.ones((1, 100)),
+            np.ones((1, 100)),
+        )
+
+        np.testing.assert_array_equal(
+            sample_zigamma_mixture(*args, seed=1), sample_zigamma_mixture(*args, seed=1)
+        )
 
 
 def _grid(values):

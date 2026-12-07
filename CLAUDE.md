@@ -121,8 +121,9 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   `inference.wandb_project`. With `inference.plot` on a HIRHAM5 source it also builds
   the melt figures (`melt_evaluation_figures`: per-cell RMSE/MAE/std maps,
   true/predicted/residual/std maps for each of `inference.map_dates` — snapped to the
-  nearest predicted calendar day by `snap_map_dates` — and for the whole period, and a
-  hexbin parity plot) plus true/predicted melt totals in Gt; `to_geographic_grid` first
+  nearest predicted calendar day by `snap_map_dates` — and for the whole period, a
+  hexbin parity plot and, for the zero-inflated Gamma likelihoods, a Q-Q plot of
+  `predictive_draws` against the truth) plus true/predicted melt totals in Gt; `to_geographic_grid` first
   renames the loader's `lon`/`lat` dims back to `x`/`y` and attaches real 2D lon/lat
   (from `coords_only.zarr` for `hirham5zarr`, from EPSG:3413 for `hirham5`).
 - **`placement.py`**: loads a trained model from a W&B run, then runs DeepSensor's
@@ -206,9 +207,11 @@ figures — `grid_metric_maps_plot` (per-cell RMSE/MAE/average std), `comparison
 (true/predicted/residual/std) and `hexbin_parity_plot` — follow MeltEmulation's
 `eval_model.py` (colour limits from the data's range unless fixed, black high-count hexbins)
 and draw each panel with `plot_greenland_only`, which needs 2D geographic `lon`/`lat`
-coordinates. `utils/metrics.py` has `compute_pit_bernoulli_gamma`, the PIT calculation for
+coordinates; `qq_plot` compares two distributions' quantiles (denser in the upper tail).
+`utils/metrics.py` has `compute_pit_bernoulli_gamma`, the PIT calculation for
 the zero-inflated Bernoulli-Gamma predictive distribution used to evaluate
-precipitation-like targets, `compute_grid_metrics`/`compute_grid_metric_maps` (summary and
+precipitation-like targets (`compute_pit_zigamma_mixture` for the mixture version, and
+`sample_zigamma_mixture` to draw from either), `compute_grid_metrics`/`compute_grid_metric_maps` (summary and
 per-cell skill against the gridded truth), and `grid_cell_areas`/`total_mass_gt`/
 `melt_extent_km2` (cell areas from 2D lon/lat, melt in Gt and melt extent in km², assuming
 melt in mm w.e. per day).

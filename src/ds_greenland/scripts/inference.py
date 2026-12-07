@@ -28,6 +28,7 @@ from ds_greenland.utils.metrics import (
     compute_grid_metric_maps,
     compute_grid_metrics,
     grid_cell_areas,
+    sample_zigamma_mixture,
     total_mass_gt,
 )
 from ds_greenland.utils.wandb_utils import (
@@ -234,12 +235,78 @@ def to_geographic_grid(
     raise ValueError(f"No geographic grid for source {source!r}")
 
 
+def predictive_draws(
+    pred: xr.Dataset,
+    likelihood: str,
+    n_slab_components: int | None = None,
+    seed: int | None = 42,
+) -> xr.DataArray | None:
+    """Draw one value per point from the model's predicted distribution.
+
+    Only for the zero-inflated Gamma likelihoods, whose parameters
+    ``inference.py`` requests when plotting (as for the PIT histogram); see
+    :func:`ds_greenland.utils.metrics.sample_zigamma_mixture`.
+
+    Parameters
+    ----------
+    pred : xarray.Dataset
+        Predictions for one target variable, holding ``"mixture_probs_0"``
+        and either ``"k"``/``"scale"`` (``"bernoulli-gamma"``) or
+        ``"slab_probs_{i}"``/``"slab_k_{i}"``/``"slab_scale_{i}"`` for each
+        component ``i`` (``"mdn-zigamma"``).
+    likelihood : str
+        The model's likelihood.
+    n_slab_components : int or None, default None
+        Number of Gamma components; required for ``"mdn-zigamma"``.
+    seed : int or None, default 42
+        Seed for the random number generator.
+
+    Returns
+    -------
+    xarray.DataArray or None
+        The draws, on the grid of `pred` (NaN where it has no prediction),
+        or None if `likelihood` is not a zero-inflated Gamma.
+
+    Raises
+    ------
+    ValueError
+        If `likelihood` is ``"mdn-zigamma"`` and `n_slab_components` is None.
+
+    """
+    if likelihood == "bernoulli-gamma":
+        p_zero = pred["mixture_probs_0"]
+        slabs = [(xr.ones_like(p_zero), pred["k"], pred["scale"])]
+    elif likelihood == "mdn-zigamma":
+        if n_slab_components is None:
+            raise ValueError("mdn-zigamma draws need `n_slab_components`.")
+        p_zero = pred["mixture_probs_0"]
+        slabs = [
+            (pred[f"slab_probs_{i}"], pred[f"slab_k_{i}"], pred[f"slab_scale_{i}"])
+            for i in range(n_slab_components)
+        ]
+    else:
+        return None
+
+    valid = np.isfinite(p_zero.values).ravel()
+
+    def stacked(j: int) -> np.ndarray:
+        """Stack parameter `j` of every component, at the valid points."""
+        return np.stack([slab[j].values.ravel()[valid] for slab in slabs])
+
+    draws = np.full(valid.size, np.nan)
+    draws[valid] = sample_zigamma_mixture(
+        p_zero.values.ravel()[valid], stacked(0), stacked(1), stacked(2), seed=seed
+    )
+    return p_zero.copy(data=draws.reshape(p_zero.shape)).rename("draws")
+
+
 def melt_evaluation_figures(
     mean: xr.DataArray,
     std: xr.DataArray,
     truth: xr.DataArray,
     map_dates: Sequence[str],
     units: str = "mm w.e. day$^{-1}$",
+    draws: xr.DataArray | None = None,
 ) -> tuple[dict[str, Figure], dict[str, float]]:
     """Map and parity figures of predicted melt against the gridded truth.
 
@@ -254,14 +321,19 @@ def melt_evaluation_figures(
         `snap_map_dates`).
     units : str, default "mm w.e. day$^{-1}$"
         Units of the daily values.
+    draws : xarray.DataArray or None, default None
+        One draw per point from the predicted distribution (see
+        `predictive_draws`), on the same grid as `truth`. If given, a Q-Q
+        plot of the draws against the truth is added.
 
     Returns
     -------
     figures : dict[str, matplotlib.figure.Figure]
         ``"metric_maps"`` (per-cell RMSE/MAE/average std), ``"map_<date>"``
         (true/predicted/residual/std for each snapped date), ``"map_total"``
-        (the same, totalled over all dates) and ``"hexbin"`` (parity plot
-        over every date and cell).
+        (the same, totalled over all dates), ``"hexbin"`` (parity plot over
+        every date and cell) and, if `draws` is given, ``"qq"`` (Q-Q plot of
+        the draws against the truth, where the truth is defined).
     totals : dict[str, float]
         ``"total_gt_true"`` and ``"total_gt_pred"``: melt summed over all
         dates and cells where the truth is defined, in Gt.
@@ -305,6 +377,14 @@ def melt_evaluation_figures(
         totals_gt=(totals["total_gt_true"], totals["total_gt_pred"]),
         title=f"Surface melt, {period}",
     )
+    if draws is not None:
+        figures["qq"], _ = myplt.qq_plot(
+            truth.values,
+            draws.where(truth.notnull()).values,
+            units=units,
+            title=f"Surface melt, {period}",
+            pred_label="Predictive draw",
+        )
     return figures, totals
 
 
@@ -349,8 +429,9 @@ def main(config: DictConfig) -> None:
             histogram plot and, for ``"hirham5"``/``"hirham5zarr"``, the
             melt figures of `melt_evaluation_figures` (per-cell metric maps,
             true/predicted/residual/std maps for each of `map_dates` and for
-            the whole period, and a hexbin parity plot) and the true and
-            predicted melt totals in Gt.
+            the whole period, a hexbin parity plot and, for zero-inflated
+            Gamma likelihoods, a Q-Q plot of predictive draws against the
+            truth) and the true and predicted melt totals in Gt.
         map_dates : list[str]
             Dates for the melt maps, each snapped to the nearest predicted
             date (see `snap_map_dates`).
@@ -752,16 +833,36 @@ def main(config: DictConfig) -> None:
         # Melt maps, parity plot and Gt totals (HIRHAM5 grids only: they need
         # each cell's geographic lon/lat).
         if source in ("hirham5", "hirham5zarr"):
+            data_path = config["data"]["data_path"]
             mean_geo, std_geo, truth_geo = (
-                to_geographic_grid(da, source, config["data"]["data_path"])
+                to_geographic_grid(da, source, data_path)
                 for da in (
                     pred_aligned["mean"],
                     pred_aligned["std"],
                     truth_aligned,
                 )
             )
+            # Predictive draws for the Q-Q plot (zero-inflated Gamma models only).
+            draws = predictive_draws(
+                pred_aligned,
+                likelihood,
+                (
+                    model.config["mixture_components"]
+                    if likelihood == "mdn-zigamma"
+                    else None
+                ),
+                seed=seed,
+            )
             figures, totals = melt_evaluation_figures(
-                mean_geo, std_geo, truth_geo, map_dates
+                mean_geo,
+                std_geo,
+                truth_geo,
+                map_dates,
+                draws=(
+                    None
+                    if draws is None
+                    else to_geographic_grid(draws, source, data_path)
+                ),
             )
             logger.info("Melt totals (Gt): %s", totals)
             for name, fig in figures.items():

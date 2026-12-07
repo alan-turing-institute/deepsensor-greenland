@@ -489,6 +489,75 @@ def hexbin_parity_plot(
     return fig, ax
 
 
+def qq_plot(
+    true: ArrayLike,
+    pred: ArrayLike,
+    units: str | None = None,
+    title: str | None = None,
+    pred_label: str = "Pred.",
+) -> tuple[Figure, Axes]:
+    """Plot a quantile-quantile (Q-Q) diagram of predicted vs. true values.
+
+    Compares the two distributions, not paired values: each point is the
+    same quantile of `true` (x) and of `pred` (y), so points below the 1:1
+    line at the top mean the predictions' upper tail is too low. Quantiles
+    run from 0 to 99% in 1% steps, then in denser steps up to 99.999%, to
+    resolve the upper tail; the 99% and 99.9% points are labelled.
+
+    Parameters
+    ----------
+    true : array-like
+        True values. Flattened; NaNs are skipped.
+    pred : array-like
+        Predicted values (e.g. draws from the predictive distribution).
+        Flattened; NaNs are skipped. Need not be the same size as `true`.
+    units : str or None, default None
+        Units of the values, added to the axis labels.
+    title : str or None, default None
+        Title of the plot.
+    pred_label : str, default "Pred."
+        Name of the predicted values in the y-axis label.
+
+    Returns
+    -------
+    tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]
+        The figure and axis, with equal aspect ratio and a 1:1 line.
+
+    """
+    true_vals = np.asarray(true, dtype=float).ravel()
+    pred_vals = np.asarray(pred, dtype=float).ravel()
+    true_vals = true_vals[~np.isnan(true_vals)]
+    pred_vals = pred_vals[~np.isnan(pred_vals)]
+
+    probs = np.concatenate([np.linspace(0, 0.99, 100), 1 - np.logspace(-2, -5, 31)[1:]])
+    true_q = np.quantile(true_vals, probs)
+    pred_q = np.quantile(pred_vals, probs)
+
+    fig, ax = plt.subplots()
+    ax.plot(true_q, pred_q, "o", markersize=3)
+    for p in (0.99, 0.999):
+        i = int(np.argmin(np.abs(probs - p)))
+        ax.annotate(
+            f"{p:.1%}",
+            (true_q[i], pred_q[i]),
+            xytext=(5, -10),
+            textcoords="offset points",
+            fontsize=8,
+        )
+    lims = [min(true_q[0], pred_q[0]), max(true_q[-1], pred_q[-1])]
+    ax.plot(lims, lims, "k-", alpha=0.4, zorder=0)
+    ax.set_aspect("equal")
+    ax.set_xlim(lims)  # type: ignore[arg-type]
+    ax.set_ylim(lims)  # type: ignore[arg-type]
+
+    suffix = f" ({units})" if units else ""
+    ax.set_xlabel(f"True quantiles{suffix}")
+    ax.set_ylabel(f"{pred_label} quantiles{suffix}")
+    if title:
+        ax.set_title(title)
+    return fig, ax
+
+
 def new_placements_plot_xy(
     acqfn_da: xr.DataArray,
     newplace_df: pd.DataFrame,
@@ -780,7 +849,7 @@ def grid_metric_maps_plot(
     panels = {
         "rmse": ("RMSE", "viridis"),
         "mae": ("MAE", "viridis"),
-        "avgstd": ("Average std", "magma"),
+        "avgstd": ("Average std", "Blues"),
     }
     fig, axes = plt.subplots(
         1,
@@ -997,7 +1066,7 @@ def comparison_map_plot(
     # Std
     vmin, vmax, extend = _get_value_limits(0.0, float(std.max()), (None, std_max))
     _, pcm = plot_greenland_only(
-        std, ax=ax_std, pcolormesh_kwargs={"cmap": "magma", "vmin": vmin, "vmax": vmax}
+        std, ax=ax_std, pcolormesh_kwargs={"cmap": "Blues", "vmin": vmin, "vmax": vmax}
     )
     ax_std.set_title(std_label)
     fig.colorbar(pcm, ax=ax_std, orientation="horizontal", extend=extend, label=units)
