@@ -38,6 +38,44 @@ from ds_greenland.utils.wandb_utils import (
 
 logger = logging.getLogger(__name__)
 
+# Acquisition functions that use no model (the rest are "model-based").
+HEURISTIC_ACQ_FNS = ("Random", "ContextDist")
+
+
+def placement_run_fields(newplace_file: str) -> dict[str, str | int | bool | None]:
+    """Describe the placement run behind a ``placement.py`` new-placements CSV.
+
+    Parsed from its file name, ``NewPlace_<acq_fn>[_seed<seed>]_<...>.csv``
+    (older files have no ``_seed<seed>`` part), for grouping and filtering
+    W&B runs.
+
+    Parameters
+    ----------
+    newplace_file : str
+        Path to the CSV.
+
+    Returns
+    -------
+    dict[str, str | int | bool | None]
+        ``"acq_fn"``: the acquisition function; ``"seed"``: its seed, or None
+        if the name has none; ``"method_type"``: ``"heuristic"`` (for
+        `HEURISTIC_ACQ_FNS`) or ``"model-based"``; ``"oracle"``: whether it is
+        an oracle (uses the true field) acquisition function.
+
+    """
+    tokens = os.path.basename(newplace_file).split("_")
+    acq_fn = tokens[1]
+    seed = next(
+        (int(t[4:]) for t in tokens[2:] if t.startswith("seed") and t[4:].isdigit()),
+        None,
+    )
+    return {
+        "acq_fn": acq_fn,
+        "seed": seed,
+        "method_type": "heuristic" if acq_fn in HEURISTIC_ACQ_FNS else "model-based",
+        "oracle": acq_fn.startswith("Oracle"),
+    }
+
 
 @hydra.main(version_base=None, config_path="../configs", config_name="placement_eval")
 def main(config: DictConfig) -> None:
@@ -89,7 +127,9 @@ def main(config: DictConfig) -> None:
             linked to the training run `run_ref` in both directions (see
             `~ds_greenland.utils.wandb_utils.init_eval_run` and
             `~ds_greenland.utils.wandb_utils.link_eval_run_to_source`): the
-            settings, each metric per number of added stations (``n_added``),
+            settings (plus `placement_run_fields`' ``acq_fn``/``seed``/
+            ``method_type``/``oracle``, for grouping runs), each metric per
+            number of added stations (``n_added``),
             the existing-network values under ``baseline/``, the metrics table
             and the plot.
         wandb_project : str
@@ -318,7 +358,6 @@ def main(config: DictConfig) -> None:
 
     eval_run = None
     if log_wandb:
-        acq_fn = newplace_file.split("/")[-1].split("_")[1]
         eval_run = init_eval_run(
             run_ref,
             job_type="placement_eval",
@@ -329,7 +368,8 @@ def main(config: DictConfig) -> None:
                 "placement_eval": to_plain(placement_config),
                 "data": to_plain(config["data"]),
                 "dataloader": to_plain(config["dataloader"]),
-                "acq_fn": acq_fn,
+                # acq_fn, seed, method_type, oracle: for grouping runs in W&B
+                **placement_run_fields(newplace_file),
                 "n_placements": n_iter,
                 "weights_filename": weights_fn,
                 "likelihood": model.config["likelihood"],
