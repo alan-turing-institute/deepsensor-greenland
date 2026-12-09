@@ -70,7 +70,10 @@ The new dataset's experiment must have the same variable structure (`data.contex
 `data.target_var_IDs`, `dataloader.context_delta_t`) as the pretrained run's; its `model` section is
 ignored in favour of the pretrained architecture. Before fine-tuning, the pretrained model's loss on
 the new validation data is logged to the W&B run summary as `zero_shot/val_loss` (and
-`zero_shot/stnval_loss`), as a baseline.
+`zero_shot/stnval_loss`), as a baseline: the pretrained weights are saved as the run's best
+checkpoints (`best-weights.pt`/`best-weights-stnval.pt`, `best_val_loss_epoch` 0), and fine-tuning only
+replaces them, or resets the early-stopping count, when it beats that loss. So if fine-tuning never
+helps, the run's best checkpoint is the pretrained model.
 
 `transfer.method` chooses how the model is adapted: `full` (the default) fine-tunes every parameter,
 optionally keeping the layers listed in `transfer.freeze` fixed; `film` freezes every pretrained

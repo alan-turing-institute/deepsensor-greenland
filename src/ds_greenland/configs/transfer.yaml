@@ -34,4 +34,6 @@ transfer:
   # "decoder.links.0.before_turn_layers" (UNet downsampling path), "decoder.links.0.after_turn_layers"
   # (upsampling path), "decoder.links.0.final_linear" (output layer). Empty = fine-tune everything.
   freeze: []
-  zero_shot_eval: true # Log the pretrained model's loss on the new validation tasks first
+  # Log the pretrained model's loss on the new validation tasks first, and start best-checkpoint
+  # tracking from it (the pretrained weights are the best checkpoint until fine-tuning beats them).
+  zero_shot_eval: true

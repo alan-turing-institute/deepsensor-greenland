@@ -121,8 +121,9 @@ a `# source:` comment) are ported from
   `DataProcessor`, checks the context/target structure matches (`check_task_loader_compatible`),
   sets what to train per `transfer.method` (`prepare_for_fine_tuning`: `full` = every parameter
   except optional name-prefix `freeze`s; `film` = freeze everything and train only FiLM layers
-  added to the UNet, see `models/film.py`), logs a zero-shot baseline, and fine-tunes with
-  `Trainer`. It reuses `interpolation.py`'s `prepare_training_data` (dates → data → stations →
+  added to the UNet, see `models/film.py`), logs a zero-shot baseline (and, via
+  `Trainer.set_baseline`, saves the pretrained weights as the epoch-0 best checkpoint, so
+  fine-tuning has to beat them), and fine-tunes with `Trainer`. It reuses `interpolation.py`'s `prepare_training_data` (dates → data → stations →
   task streams) rather than copying it, so fixes there apply to both.
 
 All three scripts follow the same shape: parse config/CLI args → build the source-specific data

@@ -323,7 +323,10 @@ def main(config: DictConfig) -> None:
             `freeze_parameters`).
         zero_shot_eval : bool
             If set, log the pretrained model's loss on the new validation
-            tasks before fine-tuning, as a baseline.
+            tasks before fine-tuning and use it as the baseline: the
+            pretrained weights are saved as the best checkpoint(s) (epoch 0),
+            and fine-tuning only replaces them by beating that loss (see
+            `Trainer.set_baseline`).
 
     Returns
     -------
@@ -439,7 +442,10 @@ def main(config: DictConfig) -> None:
     prepare_for_fine_tuning(model.model, method, freeze)
     logger.info("Trainable model parameters: %d", model_wrapper.count_parameters())
 
-    # When resuming, `Trainer` replaces these weights with the run's last checkpoint.
+    trainer = Trainer(model_wrapper, config, wandb_run=wandb_run)
+
+    # When resuming, `Trainer` has already replaced these weights with the run's
+    # last checkpoint and restored its best losses.
     if transfer_config["zero_shot_eval"] and not resume:
         logger.info("Computing zero-shot loss of the pretrained model...")
         zero_shot = {"zero_shot/val_loss": mean_task_loss(model, data.val_tasks)}
@@ -451,8 +457,11 @@ def main(config: DictConfig) -> None:
             logger.info("%s: %.6f", key, value)
         if wandb_run is not None:
             wandb_run.summary.update(zero_shot)
-
-    trainer = Trainer(model_wrapper, config, wandb_run=wandb_run)
+        # Fine-tuning must beat the pretrained model to replace it as the
+        # run's best checkpoint (saved as epoch 0).
+        trainer.set_baseline(
+            zero_shot["zero_shot/val_loss"], zero_shot.get("zero_shot/stnval_loss")
+        )
 
     logger.info("Starting fine-tuning...")
     trainer.train(
