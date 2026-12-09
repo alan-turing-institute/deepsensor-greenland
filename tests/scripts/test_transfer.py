@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -370,3 +371,100 @@ class TestFetchPretrainedFiles:
         root = os.path.join("wandb", "run-abc123")
         assert files_path == os.path.join(root, "files")
         assert calls == [(self.RUN_REF, root, f) for f in self.FILES]
+
+
+class TestFetchPretrainedRunConfig:
+    RUN_REF = "entity/project/abc123"
+
+    def test_uses_local_copy(self, tmp_path, monkeypatch):
+        (tmp_path / tr.RUN_CONFIG_FILE).write_text("data: {}\n")
+
+        def no_download(*args):
+            raise AssertionError("should not download")
+
+        monkeypatch.setattr(tr, "download_wandb_file", no_download)
+
+        path = tr.fetch_pretrained_run_config(self.RUN_REF, str(tmp_path))
+        assert path == str(tmp_path / tr.RUN_CONFIG_FILE)
+
+    def test_downloads_next_to_the_other_files(self, tmp_path, monkeypatch):
+        files_path = tmp_path / "files"
+        files_path.mkdir()
+        calls = []
+
+        def download(run_ref, root, file):
+            calls.append((run_ref, root, file))
+            (files_path / file).write_text("data: {}\n")
+
+        monkeypatch.setattr(tr, "download_wandb_file", download)
+
+        path = tr.fetch_pretrained_run_config(self.RUN_REF, str(files_path))
+        assert path == str(files_path / tr.RUN_CONFIG_FILE)
+        assert calls == [(self.RUN_REF, str(tmp_path), tr.RUN_CONFIG_FILE)]
+
+    def test_returns_none_when_the_run_has_none(self, tmp_path, monkeypatch):
+        def missing(*args):
+            raise ValueError("no such file")
+
+        monkeypatch.setattr(tr, "download_wandb_file", missing)
+
+        assert tr.fetch_pretrained_run_config(self.RUN_REF, str(tmp_path)) is None
+
+
+class TestCheckVariableOrder:
+    PRETRAINED: ClassVar[dict[str, Any]] = {
+        "context_var_IDs": [["snmel_abs"], ["tas_abs", "rainfall_abs"]],
+        "target_var_IDs": "snmel_abs",
+    }
+
+    def test_same_variables_in_same_order(self):
+        assert tr.check_variable_order(self.PRETRAINED, self.PRETRAINED) == []
+
+    def test_renamed_variables_are_not_flagged(self):
+        new = {
+            "context_var_IDs": [["t2m_abs"], ["2t_abs", "tp_abs"]],
+            "target_var_IDs": ["t2m_abs"],
+        }
+        assert tr.check_variable_order(self.PRETRAINED, new) == []
+
+    def test_flags_swapped_variables(self, caplog):
+        new = {
+            "context_var_IDs": [["snmel_abs"], ["rainfall_abs", "tas_abs"]],
+            "target_var_IDs": "snmel_abs",
+        }
+
+        with caplog.at_level("WARNING", logger=tr.logger.name):
+            misordered = tr.check_variable_order(self.PRETRAINED, new)
+
+        assert len(misordered) == 2
+        assert "'tas_abs' (set 1, position 0)" in misordered[0]
+        assert "set 1, position 1" in misordered[0]
+        assert "paired with 'rainfall_abs'" in misordered[0]
+        assert "not in the pretrained run's order" in caplog.text
+
+    def test_flags_variables_moved_between_sets(self):
+        new = {
+            "context_var_IDs": [["tas_abs"], ["snmel_abs", "rainfall_abs"]],
+            "target_var_IDs": "snmel_abs",
+        }
+        misordered = tr.check_variable_order(self.PRETRAINED, new)
+        assert len(misordered) == 2
+        assert "'snmel_abs' (set 0, position 0)" in misordered[0]
+        assert "is at set 1, position 0" in misordered[0]
+
+    def test_logs_the_pairing(self, caplog):
+        new = {
+            "context_var_IDs": [["snmel_abs"], ["2t_abs", "rainfall_abs"]],
+            "target_var_IDs": "snmel_abs",
+        }
+        with caplog.at_level("INFO", logger=tr.logger.name):
+            tr.check_variable_order(self.PRETRAINED, new)
+        assert "context set 1: tas_abs -> 2t_abs, rainfall_abs" in caplog.text
+        assert "target set 0: snmel_abs" in caplog.text
+
+    def test_leaves_structure_differences_to_the_structure_check(self):
+        new = {
+            "context_var_IDs": [["snmel_abs"]],
+            "target_var_IDs": "snmel_abs",
+        }
+        assert tr.check_variable_order(self.PRETRAINED, new) == []

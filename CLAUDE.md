@@ -118,7 +118,9 @@ a `# source:` comment) are ported from
   rebuilds its exact architecture by passing its saved `model_config.json` (every
   `construct_neural_process` argument, incl. `internal_density`) back to `ConvNP` (replacing the
   experiment's `model` section), normalises the selected experiment's dataset with the pretrained
-  `DataProcessor`, checks the context/target structure matches (`check_task_loader_compatible`),
+  `DataProcessor`, checks the context/target structure matches (`check_task_loader_compatible`) and logs/warns
+  about how its variables pair by position with the pretrained run's `run_config.yaml`
+  (`check_variable_order`; names may differ across sources, so only apparent reordering warns),
   sets what to train per `transfer.method` (`prepare_for_fine_tuning`: `full` = every parameter
   except optional name-prefix `freeze`s; `film` = freeze everything and train only FiLM layers
   added to the UNet, see `models/film.py`), logs a zero-shot baseline (and, via

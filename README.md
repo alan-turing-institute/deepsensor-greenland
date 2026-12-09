@@ -68,7 +68,11 @@ uv run src/ds_greenland/scripts/transfer.py experiment=<new dataset experiment> 
 
 The new dataset's experiment must have the same variable structure (`data.context_var_IDs`,
 `data.target_var_IDs`, `dataloader.context_delta_t`) as the pretrained run's; its `model` section is
-ignored in favour of the pretrained architecture. Before fine-tuning, the pretrained model's loss on
+ignored in favour of the pretrained architecture. Variables are matched by position, not name (so a
+model can be transferred between sources that name the same quantity differently, e.g. `2t_abs` and
+`tas_abs`): the script logs how each pretrained variable pairs with the new experiment's, read from
+the pretrained run's `run_config.yaml`, and warns if a pretrained variable appears in a different
+position, which usually means the new experiment lists its variables in the wrong order. Before fine-tuning, the pretrained model's loss on
 the new validation data is logged to the W&B run summary as `zero_shot/val_loss` (and
 `zero_shot/stnval_loss`), as a baseline: the pretrained weights are saved as the run's best
 checkpoints (`best-weights.pt`/`best-weights-stnval.pt`, `best_val_loss_epoch` 0), and fine-tuning only

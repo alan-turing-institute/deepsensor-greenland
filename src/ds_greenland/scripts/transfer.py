@@ -14,7 +14,7 @@ import glob
 import json
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import deepsensor.torch  # noqa: F401
@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_CONFIG_FILE = "model_config.json"
 DATA_PROCESSOR_CONFIG_FILE = "data_processor_config.json"
+RUN_CONFIG_FILE = "run_config.yaml"
 TRANSFER_METHODS = ("full", "film")
 
 
@@ -145,6 +146,123 @@ def check_task_loader_compatible(
             "dataloader.context_delta_t must have the same structure (number of "
             "context sets, variables per set, time offsets) as the pretrained run's."
         )
+
+
+def fetch_pretrained_run_config(run_ref: str, files_path: str) -> str | None:
+    """Return the local path of a W&B run's ``run_config.yaml``, if it has one.
+
+    Uses the copy in `files_path` if there is one; otherwise downloads it next
+    to the run's other files. Runs saved before `Trainer` uploaded its full
+    config have none.
+
+    Parameters
+    ----------
+    run_ref : str
+        Fully qualified W&B run reference, e.g. ``"entity/project/run_id"``.
+    files_path : str
+        The run's local files directory (from `fetch_pretrained_files`).
+
+    Returns
+    -------
+    str | None
+        Path to ``run_config.yaml``, or ``None`` if it couldn't be fetched.
+
+    """
+    path = os.path.join(files_path, RUN_CONFIG_FILE)
+    if not os.path.exists(path):
+        try:
+            download_wandb_file(run_ref, os.path.dirname(files_path), RUN_CONFIG_FILE)
+        # Only used for a sanity check, so any failure (no such file, no access,
+        # offline) just skips it.
+        except Exception as err:
+            logger.warning(
+                "Couldn't fetch %s for %s: %s", RUN_CONFIG_FILE, run_ref, err
+            )
+            return None
+    return path if os.path.exists(path) else None
+
+
+def _variable_sets(var_IDs: Any) -> list[list[str]]:
+    """Normalise ``context_var_IDs``/``target_var_IDs`` to a list of variable sets.
+
+    A single name is one set of one variable, a list of names is one set, and
+    a list of lists (or of names and lists mixed) is one set per item.
+    """
+    if isinstance(var_IDs, str):
+        return [[var_IDs]]
+    var_IDs = list(var_IDs)
+    if all(isinstance(v, str) for v in var_IDs):
+        return [var_IDs]
+    return [[v] if isinstance(v, str) else list(v) for v in var_IDs]
+
+
+def check_variable_order(
+    pretrained_data: Mapping[str, Any], new_data: Mapping[str, Any]
+) -> list[str]:
+    """Log how the pretrained run's variables pair with the new experiment's.
+
+    The model only sees channel positions, so each pretrained variable is
+    replaced by the new variable in the same position. Names may differ (the
+    same quantity is named differently across sources, e.g. ``2t_abs`` and
+    ``tas_abs``), so differences aren't an error; but a pretrained variable
+    that the new experiment also has, in a different position, almost
+    certainly means its variables are listed in the wrong order, so that is
+    warned about. Differences in the number of sets or variables are left to
+    `check_task_loader_compatible`.
+
+    Parameters
+    ----------
+    pretrained_data : Mapping[str, Any]
+        The pretrained run's ``data`` config section (from its
+        ``run_config.yaml``).
+    new_data : Mapping[str, Any]
+        The new experiment's ``data`` config section.
+
+    Returns
+    -------
+    list[str]
+        One message per variable that looks out of order (also logged as
+        warnings); empty if none do.
+
+    """
+    misordered = []
+    for key, role in (("context_var_IDs", "context"), ("target_var_IDs", "target")):
+        pretrained_sets = _variable_sets(pretrained_data[key])
+        new_sets = _variable_sets(new_data[key])
+        positions = {
+            name: (i, j)
+            for i, names in enumerate(new_sets)
+            for j, name in enumerate(names)
+        }
+        for i, (pretrained_names, new_names) in enumerate(
+            zip(pretrained_sets, new_sets, strict=False)
+        ):
+            logger.info(
+                "%s set %d: %s",
+                role,
+                i,
+                ", ".join(
+                    name if name == new else f"{name} -> {new}"
+                    for name, new in zip(pretrained_names, new_names, strict=False)
+                ),
+            )
+            for j, (name, new) in enumerate(
+                zip(pretrained_names, new_names, strict=False)
+            ):
+                if name != new and name in positions:
+                    misordered.append(
+                        f"pretrained {role} variable {name!r} (set {i}, position {j}) "
+                        f"is at set {positions[name][0]}, position "
+                        f"{positions[name][1]} in the new experiment, so it's "
+                        f"paired with {new!r} instead"
+                    )
+    for message in misordered:
+        logger.warning(
+            "%s: the new experiment's data.context_var_IDs/target_var_IDs are "
+            "probably not in the pretrained run's order",
+            message,
+        )
+    return misordered
 
 
 def freeze_parameters(module: torch.nn.Module, prefixes: Sequence[str]) -> list[str]:
@@ -292,7 +410,8 @@ def main(config: DictConfig) -> None:
     """Fine-tune a pretrained DeepSensor model on the experiment's dataset.
 
     Fetches the pretrained run's model config, data processor and weights
-    from W&B; builds the training/validation tasks for the selected
+    from W&B, and logs how its variables pair with the experiment's (see
+    `check_variable_order`); builds the training/validation tasks for the selected
     experiment's dataset, normalised with the pretrained data processor; then
     rebuilds the pretrained model, loads its weights, sets which parameters
     to train (all but some frozen layers, or only added FiLM layers) and logs
@@ -361,6 +480,17 @@ def main(config: DictConfig) -> None:
     pretrained_model_config = load_pretrained_model_config(
         os.path.join(files_path, MODEL_CONFIG_FILE)
     )
+    run_config_path = fetch_pretrained_run_config(run_ref, files_path)
+    if run_config_path is None:
+        logger.warning(
+            "The pretrained run has no %s, so the order of the new experiment's "
+            "variables can't be checked against its",
+            RUN_CONFIG_FILE,
+        )
+    else:
+        pretrained_run_config = OmegaConf.load(run_config_path)
+        assert isinstance(pretrained_run_config, DictConfig)
+        check_variable_order(pretrained_run_config["data"], config["data"])
     with open_dict(config):
         config["model"] = pretrained_model_config
     logger.info(
