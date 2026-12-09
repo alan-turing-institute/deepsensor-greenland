@@ -14,6 +14,9 @@ inference:
   run_ref: "acoca/giant-sp/4flbw8xy"
   weights_filename: "best-weights-stnval.pt"
   date_split: "test"
+  # Predict on every `every`-th date of the split. With hirham5zarr experiments the selected dates
+  # are loaded into memory (dataloader.load_into_memory); for a long, dense run (e.g. every: 1 over
+  # many years) override dataloader.load_into_memory=false to keep the data lazy.
   every: 200
   seed: 321
   plot: false
