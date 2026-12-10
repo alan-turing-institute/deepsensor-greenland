@@ -55,10 +55,10 @@ from matplotlib.figure import Figure
 from omegaconf import DictConfig, OmegaConf
 from scipy.special import gammainc
 
-import giant_sp.utils.data as du
-from giant_sp.data import CARRA2DataLoader, HIRHAM5DataLoader, HIRHAM5ZarrDataLoader
-from giant_sp.scripts.inference import download_wandb_file, load_wandb_model
-from giant_sp.utils.data import context_sampling_with_delta
+import ds_greenland.utils.data as du
+from ds_greenland.data import CARRA2DataLoader, HIRHAM5DataLoader, HIRHAM5ZarrDataLoader
+from ds_greenland.scripts.inference import download_wandb_file, load_wandb_model
+from ds_greenland.utils.data import context_sampling_with_delta
 
 logger = logging.getLogger(__name__)
 
