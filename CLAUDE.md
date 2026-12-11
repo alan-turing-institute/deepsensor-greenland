@@ -138,7 +138,9 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   existing-network values under `baseline/`) to a linked W&B evaluation run, plus
   `placement.py`'s map for that run (`placement_map_file`) and the run's `acq_fn`/`seed`/
   `method_type`/`oracle` (`placement_run_fields`, parsed from the `newplace_file` name) as
-  config fields for grouping runs in W&B.
+  config fields for grouping runs in W&B. `placement.py`'s output names are built
+  (`placement_run_suffix`) and parsed (`placement_run_fields`, `placement_map_file`) only in
+  `utils/placement_files.py`, which the placement scripts share — change the format there.
 - **`placement_compare.py`**: loads no model; reads every `placement_eval.py` metrics CSV for
   one training run and date sampling (optionally one checkpoint, `placement_compare.weights`)
   and plots RMSE/MAE/NLL against placement iteration with one line per acquisition function

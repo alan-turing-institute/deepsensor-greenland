@@ -13,11 +13,8 @@ import wandb
 from matplotlib.figure import Figure
 from omegaconf import DictConfig
 
-from ds_greenland.scripts.placement_eval import (
-    placement_map_file,
-    placement_run_fields,
-)
 from ds_greenland.utils.config import to_plain
+from ds_greenland.utils.placement_files import placement_map_file, placement_run_fields
 from ds_greenland.utils.wandb_utils import init_eval_run, link_eval_run_to_source
 
 logger = logging.getLogger(__name__)
@@ -96,7 +93,7 @@ def load_metric_curves(files: Sequence[str]) -> pd.DataFrame:
     pandas.DataFrame
         One row per file and number of added stations: ``n_added``, the
         metric columns, the fields of
-        `~ds_greenland.scripts.placement_eval.placement_run_fields`
+        `~ds_greenland.utils.placement_files.placement_run_fields`
         (``acq_fn``, ``seed``, ``method_type``, ``oracle``) and ``file``.
 
     """

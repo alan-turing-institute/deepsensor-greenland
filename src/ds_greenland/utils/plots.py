@@ -399,8 +399,9 @@ def hexbin_parity_plot(
     (https://github.com/eschlager/MeltEmulation/): bins holding more than
     `color_threshold` points (e.g. the many zero-melt points) are drawn in
     black and left out of the colour scale, so it resolves the rest, and the
-    RMSE and MAE (pooled over all points) are written in the lower-right
-    corner.
+    RMSE and MAE are written in the lower-right corner. The RMSE is pooled
+    over all points, not per grid cell as in
+    :func:`ds_greenland.utils.metrics.compute_grid_metrics`.
 
     Parameters
     ----------
@@ -463,7 +464,10 @@ def hexbin_parity_plot(
     err = pred_vals - true_vals
     _corner_text(
         ax,
-        [f"RMSE: {np.sqrt(np.mean(err**2)):.2f}", f"MAE: {np.mean(np.abs(err)):.2f}"],
+        [
+            f"RMSE (pooled): {np.sqrt(np.mean(err**2)):.2f}",
+            f"MAE: {np.mean(np.abs(err)):.2f}",
+        ],
     )
     if totals_gt is not None:
         ax.text(
@@ -1090,7 +1094,7 @@ def comparison_map_plot(
     _corner_text(
         ax_res,
         [
-            f"RMSE: {np.sqrt(np.mean(err**2)):.2f}",
+            f"RMSE (pooled): {np.sqrt(np.mean(err**2)):.2f}",
             f"MAE: {np.mean(np.abs(err)):.2f}",
             f"MBE: {np.mean(err):.2f}",
         ],

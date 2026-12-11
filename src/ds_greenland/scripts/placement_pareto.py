@@ -25,6 +25,7 @@ from scipy import ndimage
 import ds_greenland.utils.acquisition as gs_acq
 import ds_greenland.utils.plots as myplt
 from ds_greenland.utils.config import to_plain
+from ds_greenland.utils.placement_files import placement_run_fields
 from ds_greenland.utils.wandb_utils import init_eval_run, link_eval_run_to_source
 
 logger = logging.getLogger(__name__)
@@ -444,7 +445,7 @@ def main(config: DictConfig) -> None:
     output_dir = placement_config.output_dir
 
     run_id = run_ref.split("/")[-1]
-    acqfn_name = acq_file.split("/")[-1].split("_")[1]
+    acqfn_name = str(placement_run_fields(acq_file)["acq_fn"])
 
     # Determine whether lower ("min") or higher ("max") acquisition values are better
     acq_cls = getattr(gs_acq, acqfn_name, None) or getattr(ds_acq, acqfn_name, None)

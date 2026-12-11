@@ -155,7 +155,9 @@ class TestComparisonMapPlot:
             "Residual (pred. - true)",
             "Std",
         ]
-        assert maps[2].texts[0].get_text() == "RMSE: 1.00\nMAE: 1.00\nMBE: 1.00"
+        assert (
+            maps[2].texts[0].get_text() == "RMSE (pooled): 1.00\nMAE: 1.00\nMBE: 1.00"
+        )
         plt.close(fig)
 
     def test_time_dimension_maps_totals_and_mean_std(self, greenland_field):
@@ -261,7 +263,7 @@ class TestHexbinParityPlot:
         x = [0.0, 1.0, 2.0, np.nan]
         y = [1.0, 2.0, 3.0, 5.0]
         fig, ax = hexbin_parity_plot(x, y)
-        assert ax.texts[0].get_text() == "RMSE: 1.00\nMAE: 1.00"
+        assert ax.texts[0].get_text() == "RMSE (pooled): 1.00\nMAE: 1.00"
         assert (ax.get_xlabel(), ax.get_ylabel()) == ("True", "Pred.")
         assert ax.collections[0].colorbar.extend == "neither"
         plt.close(fig)

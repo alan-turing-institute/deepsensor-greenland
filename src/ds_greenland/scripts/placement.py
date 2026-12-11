@@ -38,6 +38,7 @@ from ds_greenland.utils.data import (
     context_sampling_with_delta,
     sample_dates_by_year_chunks,
 )
+from ds_greenland.utils.placement_files import placement_run_suffix
 from ds_greenland.utils.wandb_utils import (
     DATA_PROCESSOR_CONFIG_FILE,
     MODEL_CONFIG_FILE,
@@ -446,7 +447,15 @@ def main(config: DictConfig) -> None:
     )
 
     for run_seed, acq_fn_run in zip(seeds, acq_fn_type, strict=True):
-        run_suffix = f"{acq_fn}_seed{run_seed}_{n_new}-iter_s{temporal_sampling_method}_e{temporal_sampling_every}_sr{search_resolution}_{weights_fn}"
+        run_suffix = placement_run_suffix(
+            acq_fn,
+            run_seed,
+            n_new,
+            temporal_sampling_method,
+            temporal_sampling_every,
+            search_resolution,
+            weights_fn,
+        )
         acq_fn_path = os.path.join(savedir, f"AcqFn_{run_suffix}.nc")
         new_place_path = os.path.join(savedir, f"NewPlace_{run_suffix}.csv")
 

@@ -27,6 +27,7 @@ from ds_greenland.utils.data import (
     sample_dates_by_year_chunks,
 )
 from ds_greenland.utils.metrics import compute_grid_metrics
+from ds_greenland.utils.placement_files import placement_map_file, placement_run_fields
 from ds_greenland.utils.wandb_utils import (
     DATA_PROCESSOR_CONFIG_FILE,
     MODEL_CONFIG_FILE,
@@ -37,68 +38,6 @@ from ds_greenland.utils.wandb_utils import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Acquisition functions that use no model (the rest are "model-based").
-HEURISTIC_ACQ_FNS = ("Random", "ContextDist")
-
-
-def placement_run_fields(newplace_file: str) -> dict[str, str | int | bool | None]:
-    """Describe the placement run behind a ``placement.py`` new-placements CSV.
-
-    Parsed from its file name, ``NewPlace_<acq_fn>[_seed<seed>]_<...>.csv``
-    (older files have no ``_seed<seed>`` part), for grouping and filtering
-    W&B runs.
-
-    Parameters
-    ----------
-    newplace_file : str
-        Path to the CSV.
-
-    Returns
-    -------
-    dict[str, str | int | bool | None]
-        ``"acq_fn"``: the acquisition function; ``"seed"``: its seed, or None
-        if the name has none; ``"method_type"``: ``"heuristic"`` (for
-        `HEURISTIC_ACQ_FNS`) or ``"model-based"``; ``"oracle"``: whether it is
-        an oracle (uses the true field) acquisition function.
-
-    """
-    tokens = os.path.basename(newplace_file).split("_")
-    acq_fn = tokens[1]
-    seed = next(
-        (int(t[4:]) for t in tokens[2:] if t.startswith("seed") and t[4:].isdigit()),
-        None,
-    )
-    return {
-        "acq_fn": acq_fn,
-        "seed": seed,
-        "method_type": "heuristic" if acq_fn in HEURISTIC_ACQ_FNS else "model-based",
-        "oracle": acq_fn.startswith("Oracle"),
-    }
-
-
-def placement_map_file(newplace_file: str) -> str:
-    """Path of ``placement.py``'s map figure for a new-placements CSV.
-
-    ``placement.py`` writes ``<output>/placement/<acq_fn>/NewPlace_<suffix>.csv``
-    and the matching acquisition-function map with the new and existing
-    stations to ``<output>/placement/figures/newplacements_<suffix>.jpg``.
-
-    Parameters
-    ----------
-    newplace_file : str
-        Path to the CSV, in ``placement.py``'s output layout.
-
-    Returns
-    -------
-    str
-        Path the map figure would be at (not checked to exist).
-
-    """
-    suffix = os.path.basename(newplace_file).removeprefix("NewPlace_")
-    suffix = suffix.removesuffix(".csv")
-    placement_dir = os.path.dirname(os.path.dirname(newplace_file))
-    return os.path.join(placement_dir, "figures", f"newplacements_{suffix}.jpg")
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="placement_eval")
