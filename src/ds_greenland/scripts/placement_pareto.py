@@ -13,6 +13,7 @@ import pandas as pd
 
 # src
 import paretoset
+import wandb
 import xarray as xr
 from deepsensor.data.processor import DataProcessor
 from matplotlib.collections import PathCollection
@@ -23,6 +24,9 @@ from scipy import ndimage
 
 import ds_greenland.utils.acquisition as gs_acq
 import ds_greenland.utils.plots as myplt
+from ds_greenland.utils.config import to_plain
+from ds_greenland.utils.placement_files import placement_run_fields
+from ds_greenland.utils.wandb_utils import init_eval_run, link_eval_run_to_source
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +279,45 @@ def distance_to_border(field: xr.DataArray) -> xr.DataArray:
     return out
 
 
+def pareto_sites_table(
+    alpha_df: pd.DataFrame,
+    mask: NDArray[np.bool_],
+    rank: NDArray[np.integer],
+    sites_lonlat: pd.DataFrame,
+) -> pd.DataFrame:
+    """Tabulate the Pareto-optimal sites with their objectives and location.
+
+    Parameters
+    ----------
+    alpha_df : pandas.DataFrame
+        One row per candidate cell: ``alpha_1`` (acquisition value) and
+        ``alpha_2`` (cost).
+    mask : numpy.ndarray
+        Boolean Pareto-optimality of each row of `alpha_df`.
+    rank : numpy.ndarray
+        Pareto rank of each row of `alpha_df`.
+    sites_lonlat : pandas.DataFrame
+        ``lon``/``lat`` of the Pareto-optimal rows of `alpha_df`, in the
+        same order (as returned by `reproject_points`).
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per Pareto-optimal site: ``lon``, ``lat``, ``acquisition``,
+        ``cost``, ``rank``.
+    """
+    optimal = alpha_df[mask]
+    return pd.DataFrame(
+        {
+            "lon": sites_lonlat["lon"].to_numpy(),
+            "lat": sites_lonlat["lat"].to_numpy(),
+            "acquisition": optimal["alpha_1"].to_numpy(),
+            "cost": optimal["alpha_2"].to_numpy(),
+            "rank": rank[mask],
+        }
+    )
+
+
 @hydra.main(version_base=None, config_path="../configs", config_name="placement_pareto")
 def main(config: DictConfig) -> None:
     """Find Pareto-optimal placements trading off informativeness against a cost.
@@ -322,8 +365,9 @@ def main(config: DictConfig) -> None:
         ``config.placement_pareto`` holds the run-specific parameters:
 
         run_ref : str
-            Weights & Biases run reference (``"entity/project/run_id"``);
-            only its ``run_id`` is used, to name outputs.
+            Weights & Biases run reference (``"entity/project/run_id"``) of
+            the training run; its ``run_id`` names the outputs, and the W&B
+            run is linked to it if `log_wandb` is set.
         acq_file : str
             Path to a NetCDF of acquisition-function values with
             ``iteration`` and ``time`` dims (as written by ``placement.py``).
@@ -345,6 +389,19 @@ def main(config: DictConfig) -> None:
         output_dir : str
             Root directory for outputs; results go under
             ``<output_dir>/<run_id>/``.
+        log_wandb : bool
+            If set, logs the combined figure and the Pareto-optimal sites
+            (`pareto_sites_table`), with ``n_pareto``/``n_ranks`` in the
+            summary and ``acq_fn``/``cost`` as config fields, to a W&B run in
+            `wandb_project`, linked to the training run `run_ref` in both
+            directions (see `~ds_greenland.utils.wandb_utils.init_eval_run`
+            and `~ds_greenland.utils.wandb_utils.link_eval_run_to_source`).
+        wandb_project : str
+            W&B project for the Pareto run.
+        wandb_entity : str | None
+            W&B entity for the Pareto run; None uses the training run's.
+        wandb_name : str | None
+            Display name of the Pareto run; None lets W&B generate one.
 
     Raises
     ------
@@ -388,7 +445,7 @@ def main(config: DictConfig) -> None:
     output_dir = placement_config.output_dir
 
     run_id = run_ref.split("/")[-1]
-    acqfn_name = acq_file.split("/")[-1].split("_")[1]
+    acqfn_name = str(placement_run_fields(acq_file)["acq_fn"])
 
     # Determine whether lower ("min") or higher ("max") acquisition values are better
     acq_cls = getattr(gs_acq, acqfn_name, None) or getattr(ds_acq, acqfn_name, None)
@@ -584,6 +641,36 @@ def main(config: DictConfig) -> None:
         dpi=200,
         bbox_inches="tight",
     )
+
+    if placement_config.log_wandb:
+        eval_run = init_eval_run(
+            run_ref,
+            job_type="placement_pareto",
+            project=placement_config.wandb_project,
+            entity=placement_config.wandb_entity,
+            name=placement_config.wandb_name,
+            run_config={
+                "placement_pareto": to_plain(placement_config),
+                "data": to_plain(data_config),
+                # acq_fn, cost: for grouping runs in W&B
+                "acq_fn": acqfn_name,
+                "cost": cost,
+                "acq_sense": acq_sense,
+            },
+        )
+        sites = pareto_sites_table(alpha_df, mask, rank, newplace_df)
+        eval_run.log(
+            {
+                "pareto_plot": wandb.Image(fig),
+                "pareto_sites": wandb.Table(dataframe=sites),
+            }
+        )
+        eval_run.summary.update(
+            {"n_pareto": int(mask.sum()), "n_ranks": int(rank.max())}
+        )
+        link_eval_run_to_source(run_ref, eval_run, job_type="placement_pareto")
+        eval_run.finish()
+    plt.close(fig)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,25 @@
+defaults:
+  - experiment: hirham5zarr_debug
+  - paths: jasmin
+  - override hydra/job_logging: ds_greenland
+  - _self_
+
+hydra:
+  job:
+    chdir: false
+
+placement_compare:
+  run_ref: "turing-giant/present-train/hqfaafil"
+  output_dir: "outputs"
+  # Which placement_eval.py metrics folder to read:
+  # <output_dir>/<run_id>/placement/metrics/<method>_e<every>/
+  temporal_subsampling_method: "seasonal"
+  temporal_subsampling_every: 50
+  # Only use curves from this checkpoint (the last "_" token of the file names,
+  # e.g. "weights-ep74"); null = all, which must then share one checkpoint.
+  weights: null
+  metrics: ["rmse", "mae", "nll"] # One panel each, from placement_eval.py's CSV columns
+  log_wandb: true # Log the comparison to W&B, linked to the training run (run_ref)
+  wandb_project: "placement-eval"
+  wandb_entity: "turing-giant" # null = the training run's entity
+  wandb_name: null # Run name (null = auto-generated)
