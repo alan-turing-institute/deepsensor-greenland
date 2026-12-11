@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 from deepsensor.data.processor import DataProcessor
@@ -62,3 +63,28 @@ class TestLoadRunX1Map:
 
         with pytest.raises(FileNotFoundError, match=r"run placement\.py"):
             pp.load_run_x1_map("abc123")
+
+
+class TestParetoSitesTable:
+    def test_optimal_rows_keep_their_objectives_rank_and_location(self, coords_ref):
+        # Candidate cells indexed by (lat, lon) grid indices, as in main().
+        alpha_df = pd.DataFrame(
+            {"alpha_1": [0.9, 0.5, 0.7], "alpha_2": [10.0, 20.0, 5.0]},
+            index=pd.MultiIndex.from_tuples(
+                [(1, 2), (3, 5), (4, 10)], names=["lat", "lon"]
+            ),
+        )
+        mask = np.array([True, False, True])
+        rank = np.array([1, 2, 1])
+        x_pareto = alpha_df.reset_index()[["lat", "lon"]][mask]
+        sites_lonlat = pp.reproject_points(x_pareto, coords_ref)
+
+        table = pp.pareto_sites_table(alpha_df, mask, rank, sites_lonlat)
+
+        assert list(table.columns) == ["lon", "lat", "acquisition", "cost", "rank"]
+        assert table["acquisition"].tolist() == [0.9, 0.7]
+        assert table["cost"].tolist() == [10.0, 5.0]
+        assert table["rank"].tolist() == [1, 1]
+        # Grid index (y, x) -> lat 70 + 0.1 y, lon -40 + 0.1 x (see coords_ref).
+        assert table["lat"].tolist() == pytest.approx([70.1, 70.4])
+        assert table["lon"].tolist() == pytest.approx([-39.8, -39.0])

@@ -135,7 +135,26 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   context, predicting over the full grid at each step and recording RMSE/MAE/mean std
   (`compute_grid_metrics`)/NLL, saving the predictions (NetCDF), metric curves (CSV) and a plot of
   them and, if `placement_eval.log_wandb`, logging the curves (against `n_added`, with the
-  existing-network values under `baseline/`) to a linked W&B evaluation run.
+  existing-network values under `baseline/`) to a linked W&B evaluation run, plus
+  `placement.py`'s map for that run (`placement_map_file`) and the run's `acq_fn`/`seed`/
+  `method_type`/`oracle` (`placement_run_fields`, parsed from the `newplace_file` name) as
+  config fields for grouping runs in W&B.
+- **`placement_compare.py`**: loads no model; reads every `placement_eval.py` metrics CSV for
+  one training run and date sampling (optionally one checkpoint, `placement_compare.weights`)
+  and plots RMSE/MAE/NLL against placement iteration with one line per acquisition function
+  (styles in `METHOD_STYLES`, matching the demo's acquisition-comparison figure; multi-seed
+  methods such as Random as a mean with a min–max band), saving the figure and combined
+  curves to the metrics folder and, if `placement_compare.log_wandb`, logging both, plus each
+  method's `placement.py` map (`find_placement_maps`, as `placement_map/<acq_fn>`), to a
+  linked W&B run (job type `placement_compare`).
+- **`placement_pareto.py`**: loads no model (`hirham5zarr` only); takes one `placement.py`
+  acquisition-function file (`acq_file`) and a cost (`distance2stations`, `distance2border`,
+  `elevation` or `albedo`), finds the Pareto-optimal cells trading the two off (`paretoset`),
+  and saves the objective maps, Pareto mask/rank and the optimal sites' lon/lat under
+  `placement/pareto/`, plus a combined scatter + rank-map figure. If
+  `placement_pareto.log_wandb`, it logs that figure, the sites table (`pareto_sites_table`)
+  and `n_pareto`/`n_ranks` to a linked W&B run (job type `placement_pareto`, with `acq_fn`/
+  `cost` as config fields). Its sites aren't in `placement_eval.py`'s `newplace_file` format.
 
 These scripts all follow the same shape: parse config/CLI args → build the source-specific data
 loader → sample dates (`"seasonal"`, a Gaussian-weighted-by-day-of-year subsample, or
@@ -219,7 +238,7 @@ melt in mm w.e. per day).
 ### Configuration
 
 Every script is a Hydra entry point composing its config from `src/ds_greenland/configs/`:
-`base.yaml`/`inference.yaml`/`placement.yaml`/`placement_eval.yaml` are the per-script entry configs (each defaulting
+`base.yaml`/`inference.yaml`/`placement.yaml`/`placement_eval.yaml`/`placement_compare.yaml` are the per-script entry configs (each defaulting
 to one `experiment`). `configs/experiment/{carra2,hirham5}{,_debug}.yaml` each hold their own
 `data`/`dataloader` section plus the `model`/`training`/`logging`/`visualization` values that
 differ for that source; scalars identical across every source (optimizer/scheduler settings,

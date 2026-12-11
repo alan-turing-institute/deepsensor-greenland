@@ -77,6 +77,30 @@ def placement_run_fields(newplace_file: str) -> dict[str, str | int | bool | Non
     }
 
 
+def placement_map_file(newplace_file: str) -> str:
+    """Path of ``placement.py``'s map figure for a new-placements CSV.
+
+    ``placement.py`` writes ``<output>/placement/<acq_fn>/NewPlace_<suffix>.csv``
+    and the matching acquisition-function map with the new and existing
+    stations to ``<output>/placement/figures/newplacements_<suffix>.jpg``.
+
+    Parameters
+    ----------
+    newplace_file : str
+        Path to the CSV, in ``placement.py``'s output layout.
+
+    Returns
+    -------
+    str
+        Path the map figure would be at (not checked to exist).
+
+    """
+    suffix = os.path.basename(newplace_file).removeprefix("NewPlace_")
+    suffix = suffix.removesuffix(".csv")
+    placement_dir = os.path.dirname(os.path.dirname(newplace_file))
+    return os.path.join(placement_dir, "figures", f"newplacements_{suffix}.jpg")
+
+
 @hydra.main(version_base=None, config_path="../configs", config_name="placement_eval")
 def main(config: DictConfig) -> None:
     """Evaluate how adding proposed station placements changes model skill.
@@ -129,7 +153,8 @@ def main(config: DictConfig) -> None:
             `~ds_greenland.utils.wandb_utils.link_eval_run_to_source`): the
             settings (plus `placement_run_fields`' ``acq_fn``/``seed``/
             ``method_type``/``oracle``, for grouping runs), each metric per
-            number of added stations (``n_added``),
+            number of added stations (``n_added``), ``placement.py``'s map of
+            the placements (`placement_map_file`, if it exists),
             the existing-network values under ``baseline/``, the metrics table
             and the plot.
         wandb_project : str
@@ -495,6 +520,13 @@ def main(config: DictConfig) -> None:
                 "metrics_plot": wandb.Image(fig),
             }
         )
+        # placement.py's map of the acquisition function and the new/existing
+        # stations, if it's where placement.py saved it.
+        map_file = placement_map_file(newplace_file)
+        if os.path.exists(map_file):
+            eval_run.log({"placement_map": wandb.Image(map_file)})
+        else:
+            logger.warning("No placement map at %s; not logging one", map_file)
         link_eval_run_to_source(run_ref, eval_run, job_type="placement_eval")
         eval_run.finish()
 
