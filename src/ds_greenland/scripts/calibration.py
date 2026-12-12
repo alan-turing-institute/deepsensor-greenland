@@ -6,6 +6,13 @@ the predictive distribution against the gridded truth. The Bernoulli part of the
 likelihood is read as melt occurrence (melt / no melt) and the Gamma part as melt
 amount.
 
+With ``diagnostics.melt_threshold`` ``t > 0``, observations ``<= t`` count as no
+melt and every score is computed for the predictive distribution censored at
+``t``: all mass at or below ``t`` (the Bernoulli zero plus the Gamma's mass in
+``(0, t]``) is one "no melt" outcome, melt probability is ``P(Y > t)``, and the
+melt-only Gamma is truncated to ``(t, inf)`` (see `enrich_prediction_columns`).
+``t = 0`` reduces to the uncensored mixture.
+
 Diagnostics written to ``<output_dir>/<run_id>/diagnostics/``:
 
 - summary tables per split (melt probability, Gamma parameters, NLL, spread);
@@ -24,7 +31,7 @@ Diagnostics written to ``<output_dir>/<run_id>/diagnostics/``:
 
 Run with the inference config of the model to diagnose, e.g.::
 
-    uv run src/giant_sp/scripts/calibration.py --config-name inference.future.local
+    uv run src/ds_greenland/scripts/calibration.py --config-name inference.future.local
 
 Optional settings live under ``diagnostics`` (see `DIAGNOSTICS_DEFAULTS`) and are
 added from the CLI with a ``+`` prefix unless the config already has the section,
@@ -53,7 +60,7 @@ from deepsensor.data.processor import DataProcessor
 from deepsensor.data.task import Task
 from matplotlib.figure import Figure
 from omegaconf import DictConfig, OmegaConf
-from scipy.special import gammainc
+from scipy.special import gammaincc
 
 import ds_greenland.utils.data as du
 from ds_greenland.data import CARRA2DataLoader, HIRHAM5DataLoader, HIRHAM5ZarrDataLoader
@@ -80,7 +87,8 @@ DIAGNOSTICS_DEFAULTS: dict[str, Any] = {
     "max_dates": 30,
     # Grid points sampled per date (None keeps every land point).
     "max_points_per_date": 5000,
-    # Observations strictly above this (raw units) count as melt.
+    # Observations strictly above this (raw units) count as melt; scores use the
+    # predictive distribution censored at this value (see module docstring).
     "melt_threshold": 0.0,
     # Context variables to bin melt-only PIT by; None uses the daily driver group
     # (`data.context_var_IDs[1]`).
@@ -103,6 +111,14 @@ DIAGNOSTICS_DEFAULTS: dict[str, Any] = {
 
 PRED_PARAMS = ["mean", "std", "mixture_probs", "k", "scale"]
 OCCURRENCE_LABELS = {0: "no melt", 1: "melt"}
+# Groups of points by predicted melt probability (``melt_prob``) for coverage:
+# name -> [lower, upper) bounds. Conditioning on the prediction (unlike on the
+# observed outcome) keeps a calibrated model's coverage at the nominal level.
+PREDICTED_MELT_GROUPS = {
+    "pred_dry": (0.0, 0.05),
+    "pred_uncertain": (0.05, 0.95),
+    "pred_melt": (0.95, 1.0 + 1e-9),
+}
 
 
 def locate_run_files(run_ref: str, files: Sequence[str]) -> str:
@@ -151,7 +167,7 @@ def candidate_split_dates(
     method : {"regular", "seasonal"}
         ``"regular"``: every `every`-th date of a `frequency` date range, as in
         ``inference.py``. ``"seasonal"``: `samples_per_year` daily dates per
-        12-month chunk weighted by `giant_sp.utils.data.seasonal_doy_weights`,
+        12-month chunk weighted by `ds_greenland.utils.data.seasonal_doy_weights`,
         as in ``interpolation.py``.
     td : numpy.timedelta64
         Offset added to every date (e.g. 12 h for HIRHAM5 daily means).
@@ -326,6 +342,14 @@ def enrich_prediction_columns(
     before evaluating the Gamma density, and Gamma moments are reported both
     normalised (``*_norm``) and in raw units.
 
+    Scores use the predictive distribution censored at `melt_threshold` ``t``:
+    with ``p`` the model's ``P(Y > 0)`` (``melt_prob_any``) and ``S`` the Gamma
+    survival function, the melt probability is ``P(Y > t) = p * S(t)``
+    (``melt_prob``), a no-melt observation (``y <= t``) scores
+    ``-log(1 - p * S(t))`` and a melt observation ``-log(p) - log(gamma_pdf(y))``.
+    For ``t = 0`` this is the uncensored Bernoulli-Gamma likelihood. The Gamma
+    moments (``gamma_mean`` etc.) are always those of the model's uncensored Gamma.
+
     Parameters
     ----------
     df : pandas.DataFrame
@@ -340,14 +364,17 @@ def enrich_prediction_columns(
     Returns
     -------
     pandas.DataFrame
-        Copy of `df` with ``melt_prob``, ``gamma_shape``, ``gamma_scale_norm``,
-        ``gamma_rate``, ``gamma_mean[_norm]``, ``gamma_std[_norm]``,
-        ``predictive_std``, ``y_true_norm``, ``observed_melt``,
-        ``target_group`` and ``nll`` (in normalised units) columns.
+        Copy of `df` with ``melt_prob_any``, ``melt_prob``, ``gamma_shape``,
+        ``gamma_scale_norm``, ``gamma_rate``, ``gamma_mean[_norm]``,
+        ``gamma_std[_norm]``, ``predictive_std``, ``y_true_norm``,
+        ``melt_threshold_norm``, ``gamma_sf_threshold`` (``S(t)``),
+        ``observed_melt``, ``target_group`` and ``nll`` (in normalised units)
+        columns.
 
     """
     df = df.copy()
-    df["melt_prob"] = df["mixture_probs_1"].clip(1e-7, 1 - 1e-7)
+    method = data_processor.config[target_var]["method"]
+    df["melt_prob_any"] = df["mixture_probs_1"].clip(1e-7, 1 - 1e-7)
     df["gamma_shape"] = df["k"]
     df["gamma_scale_norm"] = df["scale"].clip(lower=1e-12)
     df["gamma_rate"] = 1.0 / df["gamma_scale_norm"]
@@ -359,9 +386,20 @@ def enrich_prediction_columns(
         )
     df["predictive_std"] = df["std"]
     df["y_true_norm"] = data_processor.map_array(
-        df["y_true"].to_numpy(),
-        target_var,
-        method=data_processor.config[target_var]["method"],
+        df["y_true"].to_numpy(), target_var, method=method
+    )
+    threshold_norm = float(
+        data_processor.map_array(
+            np.array([melt_threshold], dtype=float), target_var, method=method
+        )[0]
+    )
+    df["melt_threshold_norm"] = threshold_norm
+    df["gamma_sf_threshold"] = gammaincc(
+        df["gamma_shape"].to_numpy(),
+        max(threshold_norm, 0.0) / df["gamma_scale_norm"].to_numpy(),
+    )
+    df["melt_prob"] = (df["melt_prob_any"] * df["gamma_sf_threshold"]).clip(
+        1e-7, 1 - 1e-7
     )
 
     melt = (df["y_true"] > melt_threshold).to_numpy()
@@ -369,7 +407,7 @@ def enrich_prediction_columns(
     df["target_group"] = np.where(melt, OCCURRENCE_LABELS[1], OCCURRENCE_LABELS[0])
 
     nll = -np.log1p(-df["melt_prob"].to_numpy())
-    nll[melt] = -np.log(df.loc[melt, "melt_prob"]) - sp.stats.gamma.logpdf(
+    nll[melt] = -np.log(df.loc[melt, "melt_prob_any"]) - sp.stats.gamma.logpdf(
         df.loc[melt, "y_true_norm"].clip(lower=1e-12),
         a=df.loc[melt, "gamma_shape"],
         scale=df.loc[melt, "gamma_scale_norm"],
@@ -381,10 +419,13 @@ def enrich_prediction_columns(
 def add_pit_columns(df: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
     """Add the full-mixture PIT and the melt-only conditional Gamma PIT.
 
-    No-melt observations sit on the point mass at zero, so their PIT is drawn
-    uniformly across the CDF jump ``[0, P(no melt)]``; melt observations use
-    the Gamma CDF above it. ``gamma_pit`` is the conditional Gamma CDF of melt
-    observations only (NaN for no-melt rows).
+    No-melt observations (``y <= t``) sit on the censored point mass, so their
+    PIT is drawn uniformly across the CDF jump ``[0, 1 - melt_prob]``; melt
+    observations use the mixture CDF ``1 - p * S(y)`` above it (``p`` =
+    ``melt_prob_any``, ``S`` the Gamma survival function). ``gamma_pit`` is the
+    CDF of the Gamma truncated to ``(t, inf)``, ``1 - S(y) / S(t)``, for melt
+    observations only (NaN for no-melt rows); for ``t = 0`` it is the plain
+    Gamma CDF.
 
     Parameters
     ----------
@@ -401,16 +442,20 @@ def add_pit_columns(df: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
     """
     df = df.copy()
     melt = df["observed_melt"].to_numpy() == 1
-    p_no_melt = 1.0 - df["melt_prob"].to_numpy()
-    gamma_cdf = gammainc(
+    gamma_sf = gammaincc(
         df["gamma_shape"].to_numpy(),
-        df["y_true_norm"].to_numpy() / df["gamma_scale_norm"].to_numpy(),
+        df["y_true_norm"].to_numpy().clip(min=0.0) / df["gamma_scale_norm"].to_numpy(),
     )
+    sf_threshold = df["gamma_sf_threshold"].to_numpy()
     rng = np.random.default_rng(seed)
-    pit = rng.uniform(size=len(df)) * p_no_melt
-    pit[melt] = p_no_melt[melt] + (1.0 - p_no_melt[melt]) * gamma_cdf[melt]
+    pit = rng.uniform(size=len(df)) * (1.0 - df["melt_prob"].to_numpy())
+    pit[melt] = 1.0 - df["melt_prob_any"].to_numpy()[melt] * gamma_sf[melt]
     df["pit"] = np.clip(pit, 0.0, 1.0)
-    df["gamma_pit"] = np.where(melt, np.clip(gamma_cdf, 0.0, 1.0), np.nan)
+    # S(t) can underflow to 0 for a Gamma far below t; a melt observation is then
+    # beyond every predicted quantile (PIT 1).
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gamma_pit = np.where(sf_threshold > 0, 1.0 - gamma_sf / sf_threshold, 1.0)
+    df["gamma_pit"] = np.where(melt, np.clip(gamma_pit, 0.0, 1.0), np.nan)
     return df
 
 
@@ -420,6 +465,7 @@ def summary_table(diag: pd.DataFrame) -> pd.DataFrame:
         n=("y_true", "size"),
         observed_melt_freq=("observed_melt", "mean"),
         mean_pred_melt_prob=("melt_prob", "mean"),
+        mean_pred_melt_prob_any=("melt_prob_any", "mean"),
         gamma_shape_mean=("gamma_shape", "mean"),
         gamma_shape_std=("gamma_shape", "std"),
         gamma_rate_mean=("gamma_rate", "mean"),
@@ -603,11 +649,13 @@ def sample_marginal_ensemble(
     gamma_scale: np.ndarray,
     n_samples: int,
     rng: np.random.Generator,
+    threshold: float = 0.0,
 ) -> np.ndarray:
     """Draw an ensemble from each point's Bernoulli-Gamma marginal prediction.
 
     Each member is ``0`` with probability ``1 - melt_prob`` and otherwise a
-    ``Gamma(gamma_shape, gamma_scale)`` draw. Points are sampled independently
+    ``Gamma(gamma_shape, gamma_scale)`` draw; draws ``<= threshold`` are then
+    censored to ``0`` (see `coverage_table`). Points are sampled independently
     (marginals only, no spatial correlation).
 
     Parameters
@@ -618,6 +666,8 @@ def sample_marginal_ensemble(
         Ensemble members per point.
     rng : numpy.random.Generator
         Random number generator.
+    threshold : float, default=0.0
+        Censoring threshold, in the units of `gamma_scale`.
 
     Returns
     -------
@@ -630,7 +680,7 @@ def sample_marginal_ensemble(
     amount = rng.gamma(
         np.asarray(gamma_shape)[:, None], np.asarray(gamma_scale)[:, None], size=size
     )
-    return np.where(melt, amount, 0.0)
+    return np.where(melt & (amount > threshold), amount, 0.0)
 
 
 def ensemble_coverage(
@@ -719,17 +769,29 @@ def coverage_table(
     For every point, `n_samples` members are drawn from its marginal
     Bernoulli-Gamma prediction (normalised units, see
     `sample_marginal_ensemble`) and scored against ``y_true_norm`` with
-    `ensemble_coverage`. A calibrated model has observed coverage equal to the
-    nominal level. No-melt targets (``0``) are covered whenever the lower
+    `ensemble_coverage`. Both are censored at the melt threshold
+    (``melt_threshold_norm``): members ``<= t`` and no-melt observations are set
+    to ``0``, so coverage is that of the censored predictive distribution. A
+    calibrated model has observed coverage equal to the nominal level. No-melt targets (``0``) are covered whenever the lower
     ensemble quantile is ``0``, so dry points inflate coverage at low levels
     when ``P(no melt)`` is large. ``observed_coverage_randomized`` removes that
     by breaking ties at random: a point is covered when its
     `randomized_ensemble_pit` lies in ``[0.5 - level / 2, 0.5 + level / 2]``.
 
+    ``observed_coverage_melt``/``_no_melt`` condition on the observed outcome
+    and are descriptive only: even a calibrated model under-covers melt and
+    over-covers no-melt targets there. To locate miscalibration, the
+    randomized coverage is also reported per `PREDICTED_MELT_GROUPS` group
+    (``observed_coverage_randomized_<group>``, with ``n_<group>`` points), which
+    conditions on the prediction and so stays at the nominal level for a
+    calibrated model.
+
     Parameters
     ----------
     diag : pandas.DataFrame
-        Output of `enrich_prediction_columns`, with a ``split`` column.
+        Output of `enrich_prediction_columns`, with a ``split`` column (uses
+        ``melt_prob_any``, ``gamma_shape``, ``gamma_scale_norm``,
+        ``y_true_norm``, ``observed_melt`` and ``melt_threshold_norm``).
     coverage_levels : Sequence[float] or None, default=None
         Nominal levels; None uses `default_coverage_levels`.
     n_samples : int, default=100
@@ -745,8 +807,10 @@ def coverage_table(
         One row per split and level with ``split``, ``coverage_level``, ``n``,
         ``observed_coverage``, ``observed_coverage_melt``,
         ``observed_coverage_no_melt``, ``observed_coverage_randomized``,
-        ``abs_error`` (``|observed_coverage - coverage_level|``) and
-        ``abs_error_randomized``.
+        ``n_<group>`` and ``observed_coverage_randomized_<group>`` per
+        `PREDICTED_MELT_GROUPS` group (NaN for an empty group), ``abs_error``
+        (``|observed_coverage - coverage_level|``), ``abs_error_randomized``
+        and ``abs_error_randomized_<group>``.
 
     """
     levels = list(coverage_levels or default_coverage_levels())
@@ -755,16 +819,22 @@ def coverage_table(
     for split, split_df in diag.groupby("split", sort=False):
         covered = np.empty((len(levels), len(split_df)))
         pit = np.empty(len(split_df))
+        threshold = float(split_df["melt_threshold_norm"].iloc[0])
         for start in range(0, len(split_df), chunk_size):
             chunk = split_df.iloc[start : start + chunk_size]
             samples = sample_marginal_ensemble(
-                chunk["melt_prob"].to_numpy(),
+                chunk["melt_prob_any"].to_numpy(),
                 chunk["gamma_shape"].to_numpy(),
                 chunk["gamma_scale_norm"].to_numpy(),
                 n_samples,
                 rng,
+                threshold=threshold,
             )
-            y_true = chunk["y_true_norm"].to_numpy()
+            y_true = np.where(
+                chunk["observed_melt"].to_numpy() == 1,
+                chunk["y_true_norm"].to_numpy(),
+                0.0,
+            )
             pit[start : start + len(chunk)] = randomized_ensemble_pit(
                 samples, y_true, rng
             )
@@ -773,7 +843,19 @@ def coverage_table(
                     samples, y_true, level
                 )
         melt = split_df["observed_melt"].to_numpy() == 1
+        melt_prob = split_df["melt_prob"].to_numpy()
+        groups = {
+            name: (melt_prob >= low) & (melt_prob < high)
+            for name, (low, high) in PREDICTED_MELT_GROUPS.items()
+        }
         for i, level in enumerate(levels):
+            covered_randomized = np.abs(pit - 0.5) <= level / 2
+            group_columns: dict[str, float] = {}
+            for name, mask in groups.items():
+                group_columns[f"n_{name}"] = int(mask.sum())
+                group_columns[f"observed_coverage_randomized_{name}"] = (
+                    covered_randomized[mask].mean() if mask.any() else np.nan
+                )
             rows.append(
                 {
                     "split": split,
@@ -786,16 +868,16 @@ def coverage_table(
                     "observed_coverage_no_melt": (
                         covered[i, ~melt].mean() if (~melt).any() else np.nan
                     ),
-                    "observed_coverage_randomized": np.mean(
-                        np.abs(pit - 0.5) <= level / 2
-                    ),
+                    "observed_coverage_randomized": covered_randomized.mean(),
+                    **group_columns,
                 }
             )
     table = pd.DataFrame(rows)
     table["abs_error"] = (table["observed_coverage"] - table["coverage_level"]).abs()
-    table["abs_error_randomized"] = (
-        table["observed_coverage_randomized"] - table["coverage_level"]
-    ).abs()
+    for suffix in ["", *(f"_{name}" for name in PREDICTED_MELT_GROUPS)]:
+        table[f"abs_error_randomized{suffix}"] = (
+            table[f"observed_coverage_randomized{suffix}"] - table["coverage_level"]
+        ).abs()
     return table
 
 
@@ -803,16 +885,18 @@ def coverage_calibration_error(coverage: pd.DataFrame) -> pd.DataFrame:
     """Per-split mean ``|observed - nominal|`` coverage (autocast's MultiCoverage).
 
     ``coverage_calibration_error`` uses autocast's coverage;
-    ``coverage_calibration_error_randomized`` the tie-broken coverage (see
-    `coverage_table`).
+    ``coverage_calibration_error_randomized`` the tie-broken coverage, and
+    ``coverage_calibration_error_randomized_<group>`` the tie-broken coverage
+    within each `PREDICTED_MELT_GROUPS` group (see `coverage_table`).
     """
+    columns = [c for c in coverage.columns if c.startswith("abs_error")]
     return (
-        coverage.groupby("split", sort=False)[["abs_error", "abs_error_randomized"]]
+        coverage.groupby("split", sort=False)[columns]
         .mean()
         .rename(
             columns={
-                "abs_error": "coverage_calibration_error",
-                "abs_error_randomized": "coverage_calibration_error_randomized",
+                c: c.replace("abs_error", "coverage_calibration_error", 1)
+                for c in columns
             }
         )
     )
@@ -859,6 +943,46 @@ def plot_coverage(coverage: pd.DataFrame) -> Figure:
     )
     ax.grid(True, linestyle=":", alpha=0.6)
     ax.legend(fontsize=8)
+    return fig
+
+
+def plot_coverage_by_predicted_melt(coverage: pd.DataFrame) -> Figure:
+    """Randomized coverage per `PREDICTED_MELT_GROUPS` group, one panel per split."""
+    splits = list(dict.fromkeys(coverage["split"]))
+    fig, axes = plt.subplots(
+        1, len(splits), figsize=(6 * len(splits), 6), squeeze=False
+    )
+    for ax, split in zip(axes[0], splits, strict=True):
+        split_df = coverage[coverage["split"] == split]
+        ax.plot([0, 1], [0, 1], "k:", linewidth=2, label="Expected")
+        ax.plot(
+            split_df["coverage_level"],
+            split_df["observed_coverage_randomized"],
+            color="k",
+            linewidth=1,
+            alpha=0.6,
+            label=f"all (n={split_df['n'].iloc[0]:,})",
+        )
+        for i, (name, (low, high)) in enumerate(PREDICTED_MELT_GROUPS.items()):
+            n = int(split_df[f"n_{name}"].iloc[0])
+            if n == 0:
+                continue
+            ax.plot(
+                split_df["coverage_level"],
+                split_df[f"observed_coverage_randomized_{name}"],
+                color=f"C{i}",
+                linewidth=2,
+                label=f"{low:g} <= P(melt) < {min(high, 1):g} (n={n:,})",
+            )
+        ax.set(
+            xlabel=r"Coverage level, $\alpha$",
+            ylabel="Observed coverage (randomized ties)",
+            title=f"Coverage by predicted melt probability - {split}",
+            xlim=(0, 1),
+            ylim=(0, 1),
+        )
+        ax.grid(True, linestyle=":", alpha=0.6)
+        ax.legend(fontsize=8)
     return fig
 
 
@@ -1321,6 +1445,7 @@ def main(config: DictConfig) -> None:
 
     # Summary tables
     summary = summary_table(diag)
+    summary.insert(0, "melt_threshold", melt_threshold)
     save_table(summary, "summary", index=True)
     save_table(nll_by_target_group(diag), "nll_by_target_group")
     worst_cols = [
@@ -1330,6 +1455,7 @@ def main(config: DictConfig) -> None:
         "lon",
         "y_true",
         "y_true_norm",
+        "melt_prob_any",
         "melt_prob",
         "gamma_mean",
         "gamma_std",
@@ -1388,6 +1514,7 @@ def main(config: DictConfig) -> None:
     save_table(coverage, "coverage")
     save_table(coverage_calibration_error(coverage), "coverage_error", index=True)
     save_fig(plot_coverage(coverage), "coverage")
+    save_fig(plot_coverage_by_predicted_melt(coverage), "coverage_by_predicted_melt")
 
     # Distribution checks
     save_fig(plot_distributions(diag), "distributions")

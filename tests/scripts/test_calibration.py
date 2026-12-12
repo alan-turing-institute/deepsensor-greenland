@@ -1,9 +1,10 @@
 import numpy as np
 import pandas as pd
 import pytest
+import scipy as sp
 
-import giant_sp.scripts.calibration as cal
-from giant_sp.utils.data import sample_dates_by_year_chunks, seasonal_doy_weights
+import ds_greenland.scripts.calibration as cal
+from ds_greenland.utils.data import sample_dates_by_year_chunks, seasonal_doy_weights
 
 TD = np.timedelta64(12, "h")
 
@@ -118,7 +119,9 @@ def test_coverage_table_calibrated_when_truth_from_model():
     diag = pd.DataFrame(
         {
             "split": "val",
+            "melt_prob_any": 1.0,
             "melt_prob": 1.0,
+            "melt_threshold_norm": 0.0,
             "gamma_shape": shape,
             "gamma_scale_norm": scale,
             "y_true_norm": y,
@@ -145,7 +148,9 @@ def test_randomized_coverage_calibrated_with_zero_inflation():
     diag = pd.DataFrame(
         {
             "split": "val",
+            "melt_prob_any": melt_prob,
             "melt_prob": melt_prob,
+            "melt_threshold_norm": 0.0,
             "gamma_shape": shape,
             "gamma_scale_norm": scale,
             "y_true_norm": y,
@@ -168,3 +173,196 @@ def test_randomized_ensemble_pit_ties_uniform():
     np.testing.assert_allclose(
         np.histogram(pit, bins=10, range=(0, 1))[0] / len(pit), 0.1, atol=0.01
     )
+
+
+class FakeDataProcessor:
+    """Scale-only normalisation (``y_norm = y / SCALE``), like DeepSensor's."""
+
+    SCALE = 5.0
+
+    def __init__(self, var_ID: str) -> None:
+        self.config = {var_ID: {"method": "positive_semidefinite"}}
+
+    def map_array(self, data, var_ID, method=None, unnorm=False, add_offset=True):
+        data = np.asarray(data, dtype=float)
+        return data * self.SCALE if unnorm else data / self.SCALE
+
+
+def model_frame(n: int, seed: int) -> pd.DataFrame:
+    """Predictions plus truth drawn from them (raw units), i.e. a calibrated model."""
+    rng = np.random.default_rng(seed)
+    melt_prob = rng.uniform(0.05, 0.6, n)
+    shape, scale = rng.uniform(1, 4, n), rng.uniform(0.2, 1.5, n)
+    melt = rng.uniform(size=n) < melt_prob
+    y_norm = np.where(melt, rng.gamma(shape, scale), 0.0)
+    return pd.DataFrame(
+        {
+            "split": "test",
+            "y_true": y_norm * FakeDataProcessor.SCALE,
+            "mixture_probs_1": melt_prob,
+            "k": shape,
+            "scale": scale,
+            "mean": 0.0,
+            "std": 1.0,
+        }
+    )
+
+
+def diagnose(frame: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    enriched = cal.enrich_prediction_columns(
+        frame, FakeDataProcessor("snmel"), "snmel", threshold
+    )
+    return cal.add_pit_columns(enriched, seed=0)
+
+
+def assert_uniform(values: np.ndarray, atol: float = 0.01) -> None:
+    values = values[np.isfinite(values)]
+    hist = np.histogram(values, bins=10, range=(0, 1))[0] / len(values)
+    np.testing.assert_allclose(hist, 0.1, atol=atol)
+
+
+class TestMeltThreshold:
+    def test_zero_threshold_is_uncensored_mixture(self):
+        diag = diagnose(model_frame(2000, 0), 0.0)
+        np.testing.assert_allclose(diag["melt_prob"], diag["melt_prob_any"])
+        assert (diag["gamma_sf_threshold"] == 1.0).all()
+        melt = diag["observed_melt"] == 1
+        expected = sp.stats.gamma.cdf(
+            diag.loc[melt, "y_true_norm"],
+            a=diag.loc[melt, "gamma_shape"],
+            scale=diag.loc[melt, "gamma_scale_norm"],
+        )
+        np.testing.assert_allclose(diag.loc[melt, "gamma_pit"], expected, atol=1e-10)
+        np.testing.assert_allclose(
+            diag.loc[~melt, "nll"], -np.log1p(-diag.loc[~melt, "melt_prob_any"])
+        )
+
+    def test_censored_probability_and_nll(self):
+        frame = pd.DataFrame(
+            {
+                "y_true": [0.0, 1.0, 10.0],
+                "mixture_probs_1": 0.8,
+                "k": 2.0,
+                "scale": 1.0,
+                "mean": 0.0,
+                "std": 1.0,
+            }
+        )
+        threshold = 2.5  # 0.5 normalised
+        diag = cal.enrich_prediction_columns(
+            frame, FakeDataProcessor("snmel"), "snmel", threshold
+        )
+        sf = sp.stats.gamma.sf(0.5, a=2.0)
+        np.testing.assert_allclose(diag["melt_threshold_norm"], 0.5)
+        np.testing.assert_allclose(diag["melt_prob"], 0.8 * sf)
+        # 0 and 1.0 (0.2 normalised) are both "no melt": same censored NLL.
+        np.testing.assert_array_equal(diag["observed_melt"], [0.0, 0.0, 1.0])
+        np.testing.assert_allclose(diag["nll"][:2], -np.log(1 - 0.8 * sf))
+        np.testing.assert_allclose(
+            diag["nll"][2], -np.log(0.8) - sp.stats.gamma.logpdf(2.0, a=2.0)
+        )
+
+    @pytest.mark.parametrize("threshold", [0.0, 1.0, 3.0])
+    def test_calibrated_model_scores_calibrated(self, threshold):
+        diag = diagnose(model_frame(40_000, 1), threshold)
+        assert diag["observed_melt"].mean() == pytest.approx(
+            diag["melt_prob"].mean(), abs=0.01
+        )
+        assert_uniform(diag["pit"].to_numpy())
+        assert_uniform(diag["gamma_pit"].to_numpy(), atol=0.015)
+        coverage = cal.coverage_table(diag, n_samples=100, seed=0)
+        assert coverage["abs_error_randomized"].max() < 0.02
+
+    def test_uncensored_gamma_pit_is_biased_by_threshold(self):
+        # Sanity check of why censoring matters: the plain Gamma CDF of melt
+        # observations above t > 0 has no mass below CDF(t).
+        diag = diagnose(model_frame(40_000, 2), 3.0)
+        melt = diag["observed_melt"] == 1
+        plain = sp.stats.gamma.cdf(
+            diag.loc[melt, "y_true_norm"],
+            a=diag.loc[melt, "gamma_shape"],
+            scale=diag.loc[melt, "gamma_scale_norm"],
+        )
+        assert np.mean(plain < 0.1) < 0.05
+
+    def test_threshold_beyond_gamma_support(self):
+        frame = pd.DataFrame(
+            {
+                "y_true": [500.0],
+                "mixture_probs_1": 0.5,
+                "k": 2.0,
+                "scale": 0.01,
+                "mean": 0.0,
+                "std": 1.0,
+            }
+        )
+        diag = diagnose(frame, 400.0)
+        assert diag["gamma_sf_threshold"].iloc[0] == 0.0
+        assert diag["gamma_pit"].iloc[0] == 1.0
+        assert diag["melt_prob"].iloc[0] == pytest.approx(1e-7)
+
+
+class TestCoverageByPredictedMelt:
+    @staticmethod
+    def frame(seed: int, truth_shape_factor: float = 1.0) -> pd.DataFrame:
+        """Points split evenly over the three groups; truth Gamma shape scaled.
+
+        ``truth_shape_factor > 1`` draws the truth from a narrower Gamma with the
+        same mean, i.e. the predicted Gamma is overdispersed.
+        """
+        rng = np.random.default_rng(seed)
+        n = 60_000
+        melt_prob = np.repeat([0.01, 0.5, 0.99], n // 3)
+        shape, scale = np.full(n, 2.0), np.full(n, 1.0)
+        melt = rng.uniform(size=n) < melt_prob
+        truth_shape = shape * truth_shape_factor
+        y_norm = np.where(melt, rng.gamma(truth_shape, scale / truth_shape_factor), 0)
+        return pd.DataFrame(
+            {
+                "split": "test",
+                "y_true": y_norm * FakeDataProcessor.SCALE,
+                "mixture_probs_1": melt_prob,
+                "k": shape,
+                "scale": scale,
+                "mean": 0.0,
+                "std": 1.0,
+            }
+        )
+
+    def test_calibrated_model_nominal_in_every_group(self):
+        diag = diagnose(self.frame(0), 0.0)
+        table = cal.coverage_table(diag, n_samples=100, seed=0)
+        for name in cal.PREDICTED_MELT_GROUPS:
+            assert (table[f"n_{name}"] == 20_000).all()
+            assert table[f"abs_error_randomized_{name}"].max() < 0.025
+        error = cal.coverage_calibration_error(table)
+        assert {
+            f"coverage_calibration_error_randomized_{name}"
+            for name in cal.PREDICTED_MELT_GROUPS
+        } <= set(error.columns)
+
+    def test_outcome_conditioned_coverage_is_biased_even_when_calibrated(self):
+        diag = diagnose(self.frame(1), 0.0)
+        table = cal.coverage_table(diag, n_samples=100, seed=0)
+        half = table[table["coverage_level"] == 0.5].iloc[0]
+        # Dry observations' PIT sits below P(no melt): far from the nominal 0.5 ...
+        assert abs(half["observed_coverage_no_melt"] - 0.5) > 0.2
+        # ... while conditioning on the prediction stays nominal.
+        assert half["observed_coverage_randomized_pred_uncertain"] == pytest.approx(
+            0.5, abs=0.02
+        )
+
+    def test_overdispersed_gamma_shows_where_melt_is_likely(self):
+        diag = diagnose(self.frame(2, truth_shape_factor=4.0), 0.0)
+        table = cal.coverage_table(diag, n_samples=100, seed=0)
+        half = table[table["coverage_level"] == 0.5].iloc[0]
+        assert half["observed_coverage_randomized_pred_melt"] > 0.6
+        assert half["observed_coverage_randomized_pred_dry"] == pytest.approx(
+            0.5, abs=0.02
+        )
+
+    def test_plot(self):
+        diag = diagnose(self.frame(3), 0.0)
+        table = cal.coverage_table(diag, n_samples=20, seed=0)
+        fig = cal.plot_coverage_by_predicted_melt(table)
+        assert len(fig.axes[0].lines) == 2 + len(cal.PREDICTED_MELT_GROUPS)
