@@ -65,6 +65,50 @@ def open_hirham5_store(path: str) -> xr.Dataset:
         return xr.open_zarr(path, chunks=HIRHAM5_ZARR_CHUNKS)
 
 
+def _load_task_loader_shared(
+    task_loader: TaskLoader,
+    context: Sequence[xr.Dataset | xr.DataArray],
+    target: Sequence[xr.Dataset | xr.DataArray],
+) -> None:
+    """Load a task loader's context/target data, reading each source once.
+
+    `TaskLoader` casts every context/target entry to its dtype separately, so
+    entries built from the same dataset (one per ``context_delta_t`` offset,
+    and the target group, which is also a context set) become separate lazy
+    copies, and `TaskLoader.load_dask` would read and hold each one in memory.
+    This loads the first entry from each source dataset and points every other
+    entry from that source at it.
+
+    Parameters
+    ----------
+    task_loader : deepsensor.data.loader.TaskLoader
+        Task loader built from `context` and `target`. Its ``context`` and
+        ``target`` are replaced in place.
+    context : Sequence[xarray.Dataset | xarray.DataArray]
+        The context datasets `task_loader` was built from, in the same order.
+    target : Sequence[xarray.Dataset | xarray.DataArray]
+        The target datasets `task_loader` was built from, in the same order.
+
+    """
+    loaded: dict[int, xr.Dataset | xr.DataArray] = {}
+
+    def shared(
+        entry: xr.Dataset | xr.DataArray, source: xr.Dataset | xr.DataArray
+    ) -> xr.Dataset | xr.DataArray:
+        if id(source) not in loaded:
+            loaded[id(source)] = entry.load()
+        return loaded[id(source)]
+
+    task_loader.context = tuple(
+        shared(entry, source)
+        for entry, source in zip(task_loader.context, context, strict=True)
+    )
+    task_loader.target = tuple(
+        shared(entry, source)
+        for entry, source in zip(task_loader.target, target, strict=True)
+    )
+
+
 class BaseDataLoader:
     """Base class for data loaders.
 
@@ -1149,7 +1193,9 @@ class HIRHAM5ZarrDataLoader(BaseDataLoader):
         If ``self.load_into_memory`` is set, the task loader's context/target
         data (only `dates`, plus the days the context time offsets reach back
         to) is loaded into memory before returning, so building tasks doesn't
-        read from the stores again. The returned raw dataset stays lazy.
+        read from the stores again. Each source dataset is loaded once and
+        shared by all the context/target entries built from it (one per
+        ``context_delta_t`` offset). The returned raw dataset stays lazy.
 
         Parameters
         ----------
@@ -1269,7 +1315,8 @@ class HIRHAM5ZarrDataLoader(BaseDataLoader):
                 logger.info(
                     "Loading the selected dates' context/target data into memory..."
                 )
-                task_loader.load_dask()
+                targets = ds_target if isinstance(ds_target, list) else [ds_target]
+                _load_task_loader_shared(task_loader, context, targets)
                 logger.info("Loaded")
 
         return raw_ds, data_processor, task_loader

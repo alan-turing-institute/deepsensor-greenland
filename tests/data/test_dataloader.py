@@ -1,6 +1,6 @@
 import copy
 import json
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable
 from pathlib import Path
 
 import numpy as np
@@ -431,6 +431,21 @@ class TestHirham5ZarrLoadIntoMemory:
 
         for da in self._from_stores(task_loader):
             assert da.chunks is not None, da.name
+
+    def test_shares_one_copy_per_variable(self, tmp_path, dates, data_processor):
+        # The repeated context_delta_t entries (dswrad_abs at -1 and 0) and the
+        # target, which is also a context set (snmel_abs), are each held once.
+        _, _, task_loader = self._task_loader(tmp_path, dates, data_processor, True)
+
+        by_name: dict[Hashable, list[xr.DataArray]] = {}
+        for da in self._from_stores(task_loader):
+            by_name.setdefault(da.name, []).append(da)
+
+        assert len(by_name["dswrad_abs"]) == 2
+        assert len(by_name["snmel_abs"]) == 2
+        for name, arrays in by_name.items():
+            for da in arrays[1:]:
+                assert np.shares_memory(da.values, arrays[0].values), name
 
     def test_builds_the_same_tasks(self, tmp_path, dates, data_processor):
         _, _, lazy = self._task_loader(tmp_path, dates, data_processor, False)
