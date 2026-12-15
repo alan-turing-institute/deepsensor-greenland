@@ -12,27 +12,21 @@ import logging
 import os
 from typing import Any
 
-import torch
 import wandb
 from deepsensor.data.loader import TaskLoader
 from deepsensor.data.processor import DataProcessor
 from deepsensor.model.convnp import ConvNP
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from wandb.sdk.wandb_run import Run
 
-from ds_greenland.models.mdn import MDNZIGammaConvNP, install_mdn_zigamma_likelihood
+from ds_greenland.models.mdn import MDNZIGammaConvNP
+from ds_greenland.models.model import DeepSensorModel, check_task_loader_compatible
 from ds_greenland.utils.config import to_plain
-from ds_greenland.utils.model import get_available_device
 
 logger = logging.getLogger(__name__)
 
 MODEL_CONFIG_FILE = "model_config.json"
 DATA_PROCESSOR_CONFIG_FILE = "data_processor_config.json"
-
-# Likelihoods (used for surface melt) that need `MDNZIGammaConvNP`'s extra methods
-# (`p_zero`/`occurrence_entropy`/...); every other likelihood gets deepsensor's default
-# `ConvNP`.
-ZERO_INFLATED_LIKELIHOODS = ("mdn-zigamma", "bernoulli-gamma")
 
 
 def wandb_enabled(config: DictConfig) -> bool:
@@ -263,6 +257,11 @@ def load_wandb_model(
 ) -> ConvNP | MDNZIGammaConvNP:
     """Rebuild a ConvNP model from a saved config and load its trained weights.
 
+    The model is built through `DeepSensorModel` from the whole saved config, so
+    settings DeepSensor would otherwise infer from `task_loader`
+    (``internal_density``, ``encoder_scales``, ``decoder_scale``, ...) keep their
+    trained values.
+
     Parameters
     ----------
     data_processor : DataProcessor
@@ -273,8 +272,7 @@ def load_wandb_model(
         was trained on.
     config_path : str
         Path to the model's JSON config file (`MODEL_CONFIG_FILE` as saved
-        by W&B), containing ``unet_channels``, ``unet_kernels``,
-        ``likelihood`` and ``num_basis_functions``.
+        by `Trainer`), holding every argument the model was built with.
     weights_path : str
         Path to the PyTorch checkpoint (``.pt`` file) with the trained
         model weights.
@@ -286,36 +284,21 @@ def load_wandb_model(
         `weights_path` loaded, mapped onto CUDA if available and
         otherwise the CPU. An `MDNZIGammaConvNP` (exposing
         ``p_zero``/``occurrence_entropy``/...) if the likelihood is in
-        `ZERO_INFLATED_LIKELIHOODS`, otherwise deepsensor's default
+        `models.mdn.ZERO_INFLATED_LIKELIHOODS`, otherwise deepsensor's default
         `ConvNP`.
+
+    Raises
+    ------
+    ValueError
+        If `task_loader`'s context/target structure doesn't match the saved
+        model's (see `check_task_loader_compatible`).
 
     """
     with open(config_path) as f:
-        config = json.load(f)
+        model_config = json.load(f)
 
-    # Build model from config
-    model_args = {
-        "unet_channels": config["unet_channels"],
-        "unet_kernels": config["unet_kernels"],
-        "likelihood": config["likelihood"],
-        "num_basis_functions": config["num_basis_functions"],
-    }
-
-    if config["likelihood"] == "mdn-zigamma":
-        model_args["mixture_components"] = config["mixture_components"]
-        install_mdn_zigamma_likelihood(config["mixture_components"])
-    model: ConvNP
-    if config["likelihood"] in ZERO_INFLATED_LIKELIHOODS:
-        # "bernoulli-gamma" shares "mdn-zigamma"'s SpikesSlab outer mixture, so
-        # MDNZIGammaConvNP's p_zero/occurrence_entropy (needed by placement.py's
-        # occurrence-entropy acquisition functions) work for it too.
-        model = MDNZIGammaConvNP(data_processor, task_loader, **model_args)
-    else:
-        model = ConvNP(data_processor, task_loader, **model_args)
-
-    # Load model weights
-    model.model.load_state_dict(
-        torch.load(weights_path, map_location=get_available_device())
-    )
-
+    check_task_loader_compatible(model_config, task_loader)
+    model_wrapper = DeepSensorModel(OmegaConf.create({"model": model_config}))
+    model = model_wrapper.build_model(data_processor, task_loader)
+    model_wrapper.load_model(weights_path)
     return model

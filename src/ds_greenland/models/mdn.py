@@ -52,11 +52,18 @@ from plum import dispatch
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ZERO_INFLATED_LIKELIHOODS",
     "GammaMixture",
     "MDNZIGammaConvNP",
     "ZIGammaMixtureLikelihood",
     "install_mdn_zigamma_likelihood",
 ]
+
+# Likelihoods (used for surface melt) that need `MDNZIGammaConvNP`'s extra methods
+# (`p_zero`/`occurrence_entropy`/...); every other likelihood gets deepsensor's default
+# `ConvNP`. "bernoulli-gamma" shares "mdn-zigamma"'s SpikesSlab outer mixture, so those
+# methods work for it too.
+ZERO_INFLATED_LIKELIHOODS = ("mdn-zigamma", "bernoulli-gamma")
 
 
 def _bernoulli_entropy(p: np.ndarray) -> np.ndarray:

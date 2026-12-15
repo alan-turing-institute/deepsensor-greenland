@@ -69,7 +69,9 @@ consumes. Which subclass to instantiate is selected at runtime from `config["dat
 `config["model"]` dict (architecture: `unet_channels`, `unet_kernels`, `likelihood`,
 `num_basis_functions`, ...). It only handles model construction/parameter counting; actual
 training and prediction logic live elsewhere (`training/trainer.py`, `utils/model.py`) and largely
-bypass this wrapper by calling the underlying `ConvNP` directly.
+bypass this wrapper by calling the underlying `ConvNP` directly. `build_model` builds an
+`MDNZIGammaConvNP` (extra `p_zero`/`occurrence_entropy`/... methods) for the likelihoods in
+`models/mdn.py`'s `ZERO_INFLATED_LIKELIHOODS`, and deepsensor's `ConvNP` otherwise.
 
 ### Training (`training/trainer.py`, `utils/training.py`)
 
@@ -95,8 +97,11 @@ a `# source:` comment) are ported from
 W&B code shared between training and the scripts that load a trained model:
 `wandb_enabled`/`init_wandb_run` (used by `scripts/interpolation.py` and `Trainer._init_wandb`)
 start a run from `config["logging"]["wandb"]`; `fetch_run_files` (local `wandb/run*<id>/files`
-cache, else download) and `load_wandb_model` (rebuild `ConvNP`/`MDNZIGammaConvNP` from the saved
-config + weights) are used by `inference.py`, `placement.py` and `placement_eval.py`.
+cache, else download) and `load_wandb_model` are used by `inference.py`, `placement.py` and
+`placement_eval.py`. `load_wandb_model` rebuilds the model through `DeepSensorModel` from the whole
+saved `model_config.json` (after `models/model.py`'s `check_task_loader_compatible`), so settings
+DeepSensor would otherwise re-infer from the data (`internal_density`, encoder/decoder scales) keep
+their trained values. Don't go back to passing a hand-picked subset of keys.
 Evaluation runs go in their own W&B project, linked to the training run both ways:
 `init_eval_run` starts one grouped under the training run's id (training run path/URL in its
 config and notes), and `link_eval_run_to_source` writes `<job_type>/<eval run id>` → its URL into

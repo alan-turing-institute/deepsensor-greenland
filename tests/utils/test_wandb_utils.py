@@ -6,6 +6,7 @@ from typing import ClassVar
 import numpy as np
 import pytest
 import torch
+from deepsensor.data.loader import TaskLoader
 from deepsensor.model.convnp import ConvNP
 from omegaconf import OmegaConf
 
@@ -348,3 +349,33 @@ class TestLoadWandbModel:
         assert isinstance(loaded, MDNZIGammaConvNP)
         assert loaded.config["mixture_components"] == 2
         _assert_same_weights(model, loaded)
+
+    def test_keeps_saved_internal_density(self, tmp_path, tiny_dp_and_task_loader):
+        # internal_density doesn't change the weights' shapes, so a model rebuilt
+        # with the density inferred from the task loader (4 for this grid) would
+        # load the weights but predict at a different scale.
+        data_processor, task_loader, dates = tiny_dp_and_task_loader
+        model = ConvNP(
+            data_processor,
+            task_loader,
+            unet_channels=(4, 4),
+            likelihood="cnp",
+            internal_density=50,
+        )
+
+        loaded = _save_and_reload(model, tmp_path, data_processor, task_loader)
+
+        assert loaded.config["internal_density"] == 50
+        task = task_loader(dates[0], context_sampling="all", target_sampling="all")
+        np.testing.assert_allclose(loaded.mean(task), model.mean(task))
+
+    def test_mismatched_task_loader_raises(self, tmp_path, tiny_dp_and_task_loader):
+        data_processor, task_loader, _ = tiny_dp_and_task_loader
+        model = ConvNP(
+            data_processor, task_loader, unet_channels=(4, 4), likelihood="cnp"
+        )
+        ds = task_loader.context[0]
+        two_context_sets = TaskLoader(context=[ds, ds], target=ds)
+
+        with pytest.raises(ValueError, match="dim_yc"):
+            _save_and_reload(model, tmp_path, data_processor, two_context_sets)
