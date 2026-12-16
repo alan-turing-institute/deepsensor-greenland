@@ -2,6 +2,7 @@
 
 import logging
 import os
+import time
 
 import deepsensor.torch  # noqa: F401
 import geopandas as gpd
@@ -184,9 +185,11 @@ def main(config: DictConfig) -> None:
 
     # Load or create data
     logger.info("Loading data...")
+    start = time.perf_counter()
     truth_ds, data_processor, task_loader = data_loader.get_dataproc_taskload(
         dates=train_dates + val_dates
     )
+    logger.info("Loaded data in %.1f s", time.perf_counter() - start)
 
     # Load station locations
     stn_file = config["data"]["station_locations_file"]

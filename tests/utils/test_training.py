@@ -1,7 +1,12 @@
 import pytest
 import torch
+from deepsensor.model import ConvNP
 
-from ds_greenland.utils.training import batched, task_collate_fn
+from ds_greenland.utils.training import (
+    batched,
+    task_collate_fn,
+    train_epoch_with_dataloader,
+)
 
 
 class TestBatched:
@@ -47,3 +52,33 @@ class TestTaskCollateFn:
         assert result_single["yt"].shape[0] == 1
         assert result_all["yt"].shape[0] == len(dates)
         assert result_single["yt"].shape[1:] == result_all["yt"].shape[1:]
+
+
+class TestTrainEpochWithDataloader:
+    @pytest.fixture
+    def model_and_batches(self, tiny_dp_and_task_loader):
+        data_processor, task_loader, dates = tiny_dp_and_task_loader
+        model = ConvNP(data_processor, task_loader, unet_channels=(4, 4))
+        batches = [
+            task_collate_fn(
+                [task_loader(date, context_sampling="all", target_sampling="all")]
+            )
+            for date in dates[:2]
+        ]
+        optimizer = torch.optim.Adam(model.model.parameters())
+        return model, batches, optimizer
+
+    def test_records_data_and_compute_time(self, model_and_batches):
+        model, batches, optimizer = model_and_batches
+        timings: dict[str, float] = {}
+
+        losses = train_epoch_with_dataloader(model, batches, optimizer, timings=timings)
+
+        assert len(losses) == 2
+        assert set(timings) == {"train_data", "train_compute"}
+        assert all(t >= 0 for t in timings.values())
+
+    def test_runs_without_timings(self, model_and_batches):
+        model, batches, optimizer = model_and_batches
+
+        assert len(train_epoch_with_dataloader(model, batches, optimizer)) == 2

@@ -26,6 +26,7 @@ from ds_greenland.data import CARRA2DataLoader, HIRHAM5DataLoader, HIRHAM5ZarrDa
 from ds_greenland.models.mdn import MDNZIGammaConvNP, install_mdn_zigamma_likelihood
 from ds_greenland.utils.data import context_sampling_with_delta
 from ds_greenland.utils.model import get_available_device
+from ds_greenland.utils.timing import StageTimer
 
 logger = logging.getLogger(__name__)
 
@@ -292,6 +293,7 @@ def main(config: DictConfig) -> None:
     dates = pd.date_range(start=dates_start, end=dates_end, freq=frequency)[::every]
     dates = list(np.sort(dates + td).astype("datetime64[ns]"))
 
+    timer = StageTimer()
     # Locate data
     target_files = ["model_config.json", "data_processor_config.json", weights_fn]
     try:
@@ -305,12 +307,14 @@ def main(config: DictConfig) -> None:
             download_wandb_file(run_ref, root_path, f)
         files_path = os.path.join(root_path, "files")
     logger.info("Loading run data from: %s", files_path)
+    timer.lap("fetch_files")
 
     data_processor = DataProcessor(files_path)
     raw_ds, data_processor, task_loader = data_loader.get_dataproc_taskload(
         dates=dates, data_processor=data_processor
     )
     lsm = data_loader.load_aux_ds(resolution="bedmachine")
+    timer.lap("load_data")
 
     model_config_file = os.path.join(files_path, "model_config.json")
     weights_file = os.path.join(files_path, weights_fn)
@@ -318,6 +322,7 @@ def main(config: DictConfig) -> None:
     model = load_wandb_model(
         data_processor, task_loader, model_config_file, weights_file
     )
+    timer.lap("load_model")
     likelihood = model.config["likelihood"]
 
     # Bernoulli-Gamma/mdn-zigamma predictions are zero-inflated (non-continuous): PIT
@@ -350,6 +355,7 @@ def main(config: DictConfig) -> None:
             context_sampling=context_sampling_with_delta(0, delta_factor_context),
             target_sampling="all",
         )
+        timer.lap("tasks")
 
         # Predict
         logger.info("Starting prediction of %d tasks", len(val_tasks))
@@ -357,6 +363,7 @@ def main(config: DictConfig) -> None:
             val_tasks, X_t=raw_ds, X_t_mask=lsm, pred_params=pred_params
         )
         logger.info("Done")
+        timer.lap("predict")
 
         fname = f"{target_var}_{date_split}_{val_set}_e{every}_{weights_fn}_predictions"
         export_zarr(
@@ -370,6 +377,7 @@ def main(config: DictConfig) -> None:
             config["data"]["data_path"],
         )
         logger.info("Saved")
+        timer.lap("export")
 
     elif val_set == "random-land":
         logger.info("Starting task generation (%d)", len(dates))
@@ -392,6 +400,7 @@ def main(config: DictConfig) -> None:
             for i, date in enumerate(dates)
         ]
         logger.info("Finished task generation")
+        timer.lap("tasks")
 
         # Predict
         logger.info("Starting prediction of %d tasks", len(val_tasks))
@@ -399,6 +408,7 @@ def main(config: DictConfig) -> None:
             val_tasks, X_t=raw_ds, X_t_mask=lsm, pred_params=pred_params
         )
         logger.info("Done")
+        timer.lap("predict")
 
         fname = f"{target_var}_{date_split}_{val_set}_seed{seed}_e{every}_{weights_fn}_predictions"
         export_zarr(
@@ -412,6 +422,7 @@ def main(config: DictConfig) -> None:
             config["data"]["data_path"],
         )
         logger.info("Saved")
+        timer.lap("export")
 
     elif val_set == "station":
         # All station locations ever
@@ -502,6 +513,7 @@ def main(config: DictConfig) -> None:
             )
 
         stn_locs = data_processor.map_coord_array(raw_stn_locs.to_numpy().transpose())
+        timer.lap("stations")
 
         # Create set of stnval tasks
         logger.info("Starting task generation (%d)", len(dates))
@@ -513,6 +525,7 @@ def main(config: DictConfig) -> None:
             target_sampling="all",
         )
         logger.info("Finished task generation")
+        timer.lap("tasks")
 
         # Predict
         logger.info("Starting prediction of %d tasks", len(val_tasks))
@@ -520,6 +533,7 @@ def main(config: DictConfig) -> None:
             val_tasks, X_t=raw_ds, X_t_mask=lsm, pred_params=pred_params
         )
         logger.info("Done")
+        timer.lap("predict")
 
         fname = f"{target_var}_{date_split}_{val_set}_e{every}_{weights_fn}_predictions"
         export_zarr(
@@ -533,6 +547,7 @@ def main(config: DictConfig) -> None:
             config["data"]["data_path"],
         )
         logger.info("Saved")
+        timer.lap("export")
 
     else:
         raise ValueError(
@@ -582,6 +597,9 @@ def main(config: DictConfig) -> None:
         )
 
         fig.savefig(os.path.join(figfolder, f"{fname}_pit_histogram.png"))
+        timer.lap("plots")
+
+    logger.info("Timings (s): %s", timer.summary())
 
 
 if __name__ == "__main__":

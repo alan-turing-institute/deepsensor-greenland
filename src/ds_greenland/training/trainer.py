@@ -45,6 +45,7 @@ from ds_greenland.utils.model import (
     get_available_device,
     get_pred_DAs_taskstream,
 )
+from ds_greenland.utils.timing import StageTimer
 
 logger = logging.getLogger(__name__)
 
@@ -466,6 +467,8 @@ class Trainer:
         8. If W&B logging is enabled, logs all of the above metrics, and
            periodically logs prediction maps and charts, then saves the
            "last" checkpoint.
+        9. Logs how long each stage took (`StageTimer`): to the log, and
+           to W&B as ``time/<stage>``.
 
         After the loop, saves a "final" checkpoint and, if W&B logging is
         enabled, uploads it and finishes the run.
@@ -551,11 +554,13 @@ class Trainer:
             n0 = 0
             nend = self.train_config["num_epochs"]
         for ep in tqdm(range(n0, nend), desc="Training"):
+            timer = StageTimer()
             # Train
             batch_losses = tu.train_epoch_with_dataloader(
-                model, task_dataloader_tr, self.optimizer
+                model, task_dataloader_tr, self.optimizer, timings=timer.timings
             )
             epoch_loss = np.mean(batch_losses)
+            timer.lap("train")
             logger.info("Starting train set prediction")
             _, train_std_da, train_err_da = get_pred_DAs_taskstream(
                 model, task_stream_tr, 120, truth_ds, target_var, mask=mask
@@ -571,6 +576,7 @@ class Trainer:
             )
             train_mae = np.abs(train_err_da).mean().values.item()
             train_rmse = np.sqrt(np.power(train_err_da, 2).mean()).values.item()
+            timer.lap("train_predict")
 
             # Val
             # Compute validation loss
@@ -581,6 +587,7 @@ class Trainer:
                     model.loss_fn(task, normalise=True).detach().cpu().numpy()
                 )
             epoch_loss_val = np.mean(val_task_losses)
+            timer.lap("val_loss")
 
             # Update history
             self.history["train_loss"].append(epoch_loss)
@@ -625,6 +632,8 @@ class Trainer:
                         base_path=self.wandb_run.dir,
                     )
 
+            timer.lap("checkpoints")
+
             # Track val metrics
             logger.info("Starting val set prediction")
             val_pred, val_err_ds = compute_pred_ds(
@@ -649,6 +658,7 @@ class Trainer:
                     np.power(val_err_ds, 2).mean(["init_time", "lat", "lon"])  # type: ignore[list-item]
                     ** 0.5
                 )
+            timer.lap("val_predict")
 
             # Stnval
             if log_stnval and ((ep % 2 == 0) or ep == nend - 1):
@@ -703,6 +713,7 @@ class Trainer:
                     wandb.log({f"val/nll_stn/{target_var}": stnval_nll}, step=ep_log)
                     wandb.log({f"val/mae_stn/{target_var}": stnval_mae}, step=ep_log)
                     wandb.log({f"val/rmse_stn/{target_var}": stnval_rmse}, step=ep_log)
+                timer.lap("stnval")
 
             if self.use_wandb:
                 assert self.wandb_run is not None
@@ -760,6 +771,13 @@ class Trainer:
                 wandb.save(
                     os.path.join(self.local_save_dir, "last-weights.pt"),
                     base_path=self.wandb_run.dir,
+                )
+                timer.lap("wandb_logging")
+
+            logger.info("Epoch %d timings (s): %s", ep + 1, timer.summary())
+            if self.use_wandb:
+                wandb.log(
+                    {f"time/{k}": v for k, v in timer.timings.items()}, step=ep + 1
                 )
 
         # Save final model weights

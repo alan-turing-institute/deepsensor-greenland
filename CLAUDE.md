@@ -78,7 +78,9 @@ validation against both the gridded truth and held-out stations, and W&B logging
 `utils/training.py` provides the `TaskStreamDataset` / `GapFillTaskStreamDataset`
 (`IterableDataset[Task]`) that turn a date range + sampling strategy (`train_sampling`:
 `"default"`, `"stn_obs"`, `"land_obs"`, `"mixed_obs"`) into a stream of DeepSensor `Task`s, plus
-`task_collate_fn` for batching them.
+`task_collate_fn` for batching them. `Trainer` logs how long each stage of an epoch takes
+(`utils/timing.py`'s `StageTimer`; the training pass split into building batches and training on
+them), to the log and to W&B as `time/<stage>`.
 
 ### Sampling & geospatial helpers (`utils/data.py`)
 
@@ -99,6 +101,10 @@ a `# source:` comment) are ported from
   `GreedyAlgorithm` with a chosen acquisition function (`ContextDist`, `Stddev`,
   `MeanMarginalEntropy`, `OracleRMSE`, ...) to propose new sensor locations, saving results and a
   summary plot per acquisition function.
+
+`inference.py`, `placement.py` and `placement_eval.py` log how long each stage took
+(`utils/timing.py`'s `StageTimer`: fetching files, loading data and the model, building tasks,
+predicting, ...) when they finish.
 
 All three scripts follow the same shape: parse config/CLI args → build the source-specific data
 loader → sample dates (`"seasonal"`, a Gaussian-weighted-by-day-of-year subsample, or

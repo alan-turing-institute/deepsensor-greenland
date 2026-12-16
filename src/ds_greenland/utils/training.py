@@ -8,6 +8,7 @@ helper to run a single training epoch over a ``DataLoader`` of such batches.
 """
 
 import itertools
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, TypeVar, cast
 
@@ -507,6 +508,7 @@ def train_epoch_with_dataloader(
     model: ConvNP,
     task_dataloader: DataLoader[dict[str, Any]] | Iterable[dict[str, Any]],
     optimizer: torch.optim.Optimizer,
+    timings: dict[str, float] | None = None,
 ) -> list[NDArray[np.floating[Any]]]:
     """Run one training epoch over a dataloader of collated task batches.
 
@@ -523,6 +525,10 @@ def train_epoch_with_dataloader(
         ``"xt"``, ``"yt"`` and ``"model_kwargs"`` (see :func:`task_collate_fn`).
     optimizer : torch.optim.Optimizer
         Optimizer used to update ``model``'s parameters.
+    timings : dict[str, float] | None, optional
+        If given, the epoch's time spent getting batches (building and
+        collating tasks) and training on them is added to it as
+        ``"train_data"`` and ``"train_compute"``, in seconds.
 
     Returns
     -------
@@ -554,9 +560,22 @@ def train_epoch_with_dataloader(
         return train_loss.detach().cpu().numpy()
 
     batch_losses: list[NDArray[np.floating[Any]]] = []
-    for batch in tqdm(task_dataloader, desc="Batches"):
-        batch_loss = train_step(batch)
-        batch_losses.append(batch_loss)
+    data_time = compute_time = 0.0
+    batches = iter(tqdm(task_dataloader, desc="Batches"))
+    while True:
+        start = time.perf_counter()
+        batch = next(batches, None)
+        data_time += time.perf_counter() - start
+        if batch is None:
+            break
+        start = time.perf_counter()
+        # train_step copies the loss to the CPU, which waits for the GPU.
+        batch_losses.append(train_step(batch))
+        compute_time += time.perf_counter() - start
+
+    if timings is not None:
+        timings["train_data"] = data_time
+        timings["train_compute"] = compute_time
 
     return batch_losses
 
