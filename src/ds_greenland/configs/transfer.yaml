@@ -15,8 +15,8 @@ training:
 # Fine-tunes the pretrained model below on the dataset of the selected `experiment`. The
 # experiment's `model` section is ignored (the pretrained architecture is used instead), but its
 # data.context_var_IDs/target_var_IDs and dataloader.context_delta_t must have the same structure
-# as the pretrained run's (context_delta_t must match exactly). Fine-tuning usually wants a lower `training.learning_rate` than training
-# from scratch, e.g. `training.learning_rate=0.00003`.
+# as the pretrained run's (context_delta_t must match exactly). Fine-tuning usually wants a lower
+# `training.learning_rate` than training from scratch, e.g. `training.learning_rate=0.00003`.
 transfer:
   run_ref: "acoca/giant-sp/4flbw8xy" # Pretrained W&B run (entity/project/run_id)
   weights_filename: "best-weights-stnval.pt"

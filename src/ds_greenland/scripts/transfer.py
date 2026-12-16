@@ -187,6 +187,19 @@ def _variable_sets(var_IDs: Any) -> list[list[str]]:
 
     A single name is one set of one variable, a list of names is one set, and
     a list of lists (or of names and lists mixed) is one set per item.
+
+    Parameters
+    ----------
+    var_IDs : Any
+        A ``data.context_var_IDs`` or ``data.target_var_IDs`` config value: a
+        variable name, a list of names, or a list of names and/or lists of
+        names (plain or OmegaConf containers).
+
+    Returns
+    -------
+    list[list[str]]
+        The variable names, one list per set.
+
     """
     if isinstance(var_IDs, str):
         return [[var_IDs]]
@@ -495,9 +508,8 @@ def main(config: DictConfig) -> None:
         If the new dataset's structure doesn't match the pretrained model's
         (see `check_task_loader_compatible`), if its ``dataloader.context_delta_t``
         differs from the pretrained run's (see `check_context_delta_t`), for any
-        of the reasons
-        `prepare_for_fine_tuning` raises (e.g. an unknown method, or a freeze
-        prefix matching no parameters), or for any of the reasons
+        of the reasons `prepare_for_fine_tuning` raises (e.g. an unknown method,
+        or a freeze prefix matching no parameters), or for any of the reasons
         `prepare_training_data` raises.
 
     """

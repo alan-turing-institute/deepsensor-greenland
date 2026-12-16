@@ -87,13 +87,46 @@ class FiLM(nn.Module):
 def _apply_film(
     module: nn.Module, args: tuple[object, ...], output: torch.Tensor
 ) -> torch.Tensor:
-    """Forward hook passing a convolution's output through its FiLM layer."""
+    """Forward hook passing a convolution's output through its FiLM layer.
+
+    Registered by `add_film_layers` with ``register_forward_hook``, whose
+    signature this follows.
+
+    Parameters
+    ----------
+    module : torch.nn.Module
+        The convolution, holding its `FiLM` layer as its ``film`` submodule.
+    args : tuple[object, ...]
+        The convolution's inputs (unused; part of the hook signature).
+    output : torch.Tensor
+        The convolution's output.
+
+    Returns
+    -------
+    torch.Tensor
+        `output` scaled and shifted by the convolution's FiLM layer, which
+        replaces the convolution's output.
+
+    """
     film: FiLM = getattr(module, FILM_ATTR)
     return film(output)
 
 
 def _film_convs(module: nn.Module) -> list[tuple[str, _ConvNd, FiLM]]:
-    """List ``(name, conv, film)`` for every convolution in `module` that has a FiLM layer."""
+    """List the convolutions in `module` that have a FiLM layer.
+
+    Parameters
+    ----------
+    module : torch.nn.Module
+        The model's torch module (``ConvNP.model``), or any part of it.
+
+    Returns
+    -------
+    list[tuple[str, torch.nn.modules.conv._ConvNd, FiLM]]
+        ``(name, conv, film)`` for each such convolution, in `module`'s
+        ``named_modules`` order; empty if it has no FiLM layers.
+
+    """
     return [
         (name, conv, film)
         for name, conv in module.named_modules()
