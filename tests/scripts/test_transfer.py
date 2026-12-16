@@ -468,3 +468,21 @@ class TestCheckVariableOrder:
             "target_var_IDs": "snmel_abs",
         }
         assert tr.check_variable_order(self.PRETRAINED, new) == []
+
+
+class TestCheckContextDeltaT:
+    PRETRAINED: ClassVar[dict[str, Any]] = {"context_delta_t": [[0], [-2, -1, 0], [0]]}
+
+    def test_accepts_same_offsets(self):
+        tr.check_context_delta_t(
+            OmegaConf.create(self.PRETRAINED), OmegaConf.create(self.PRETRAINED)
+        )
+
+    def test_accepts_no_offsets_in_either(self):
+        tr.check_context_delta_t({"context_delta_t": None}, {"context_delta_t": None})
+
+    def test_rejects_same_count_different_values(self):
+        new = {"context_delta_t": [[0], [-4, -2, 0], [0]]}
+
+        with pytest.raises(ValueError, match=r"context_delta_t \(\[\[0\], \[-4"):
+            tr.check_context_delta_t(self.PRETRAINED, new)

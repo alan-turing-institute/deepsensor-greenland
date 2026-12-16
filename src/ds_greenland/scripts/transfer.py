@@ -265,6 +265,42 @@ def check_variable_order(
     return misordered
 
 
+def check_context_delta_t(
+    pretrained_dataloader: Mapping[str, Any], new_dataloader: Mapping[str, Any]
+) -> None:
+    """Check the new experiment uses the pretrained run's context time offsets.
+
+    Each offset in ``context_delta_t`` is a separate input to the model, which
+    learns what that offset's day means. `check_task_loader_compatible` only
+    sees how many offsets there are (through ``dim_yc``), so offsets with the
+    same count but different values (e.g. every second day instead of every
+    day) would pass it, and each input would get data from a different day than
+    the model was trained on.
+
+    Parameters
+    ----------
+    pretrained_dataloader : Mapping[str, Any]
+        The pretrained run's ``dataloader`` config section (from its
+        ``run_config.yaml``).
+    new_dataloader : Mapping[str, Any]
+        The new experiment's ``dataloader`` config section.
+
+    Raises
+    ------
+    ValueError
+        If the two ``context_delta_t`` differ.
+
+    """
+    pretrained = to_plain(pretrained_dataloader.get("context_delta_t"))
+    new = to_plain(new_dataloader.get("context_delta_t"))
+    if pretrained != new:
+        raise ValueError(
+            f"The new experiment's dataloader.context_delta_t ({new}) differs from "
+            f"the pretrained run's ({pretrained}). Each offset is a separate input "
+            "the model was trained on, so they must match."
+        )
+
+
 def freeze_parameters(module: torch.nn.Module, prefixes: Sequence[str]) -> list[str]:
     """Stop the parameters under the given name prefixes from being trained.
 
@@ -457,7 +493,9 @@ def main(config: DictConfig) -> None:
     ------
     ValueError
         If the new dataset's structure doesn't match the pretrained model's
-        (see `check_task_loader_compatible`), for any of the reasons
+        (see `check_task_loader_compatible`), if its ``dataloader.context_delta_t``
+        differs from the pretrained run's (see `check_context_delta_t`), for any
+        of the reasons
         `prepare_for_fine_tuning` raises (e.g. an unknown method, or a freeze
         prefix matching no parameters), or for any of the reasons
         `prepare_training_data` raises.
@@ -483,14 +521,15 @@ def main(config: DictConfig) -> None:
     run_config_path = fetch_pretrained_run_config(run_ref, files_path)
     if run_config_path is None:
         logger.warning(
-            "The pretrained run has no %s, so the order of the new experiment's "
-            "variables can't be checked against its",
+            "The pretrained run has no %s, so the new experiment's variable order "
+            "and dataloader.context_delta_t can't be checked against its",
             RUN_CONFIG_FILE,
         )
     else:
         pretrained_run_config = OmegaConf.load(run_config_path)
         assert isinstance(pretrained_run_config, DictConfig)
         check_variable_order(pretrained_run_config["data"], config["data"])
+        check_context_delta_t(pretrained_run_config["dataloader"], config["dataloader"])
     with open_dict(config):
         config["model"] = pretrained_model_config
     logger.info(
