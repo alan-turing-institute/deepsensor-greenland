@@ -31,6 +31,7 @@ from ds_greenland.utils.data import (
     sample_dates_by_year_chunks,
 )
 from ds_greenland.utils.model import get_available_device
+from ds_greenland.utils.timing import StageTimer
 
 logger = logging.getLogger(__name__)
 
@@ -266,6 +267,7 @@ def main(config: DictConfig) -> None:
             f"Unknown temporal sampling method: {temporal_sampling_method}"
         )
 
+    timer = StageTimer()
     # Locate data
     target_files = ["model_config.json", "data_processor_config.json", weights_fn]
     try:
@@ -279,17 +281,20 @@ def main(config: DictConfig) -> None:
             download_wandb_file(run_ref, root_path, f)
         files_path = os.path.join(root_path, "files")
     logger.info("Loading run data from: %s", files_path)
+    timer.lap("fetch_files")
 
     data_processor = DataProcessor(files_path)
     raw_ds, data_processor, task_loader = data_loader.get_dataproc_taskload(
         dates=dates, data_processor=data_processor
     )
     lsm = data_loader.load_aux_ds(resolution="bedmachine")
+    timer.lap("load_data")
 
     config_file = os.path.join(files_path, "model_config.json")
     weights_file = os.path.join(files_path, weights_fn)
 
     model = load_wandb_model(data_processor, task_loader, config_file, weights_file)
+    timer.lap("load_model")
 
     stn_file = config["data"]["station_locations_file"]
     stn_locs_df = pd.read_csv(stn_file)[
@@ -395,6 +400,7 @@ def main(config: DictConfig) -> None:
         delta_factor_context = [len(group) for group in context_delta_t]
 
     truth_da = raw_ds[target_var].sel(time=dates)
+    timer.lap("setup")
 
     pred_means = []
     pred_stds = []
@@ -406,6 +412,7 @@ def main(config: DictConfig) -> None:
             context_sampling=context_sampling_with_delta(X_added, delta_factor_context),
             target_sampling="all",
         )
+        timer.lap("tasks")
 
         pred = model.predict(tasks, X_t=raw_ds, resolution_factor=resolution_factor)
         mean_da = pred[target_var]["mean"]
@@ -413,6 +420,7 @@ def main(config: DictConfig) -> None:
 
         pred_means.append(mean_da)
         pred_stds.append(std_da)
+        timer.lap("predict")
 
         # Marginal NLL, averaged over tasks (one per date), matching Trainer's
         # val-loss computation (model.loss_fn(task, normalise=True) per task).
@@ -424,6 +432,7 @@ def main(config: DictConfig) -> None:
             for task in tasks
         ]
         nlls.append(float(np.mean(task_nlls)))
+        timer.lap("nll")
 
     # Create output directory for metrics
     metric_dir = os.path.join(
@@ -452,6 +461,7 @@ def main(config: DictConfig) -> None:
             metric_dir, newplace_file.split("/")[-1].replace(".csv", "_metrics.nc")
         )
     )
+    timer.lap("save_predictions")
 
     # Metrics
     rmses = []
@@ -477,6 +487,7 @@ def main(config: DictConfig) -> None:
             metric_dir, newplace_file.split("/")[-1].replace(".csv", "_metrics.csv")
         )
     )
+    timer.lap("metrics")
 
     fig, axs = plt.subplots(1, 4, figsize=(20, 5))
     axs[0].plot(rmses, label="RMSE")
@@ -491,6 +502,9 @@ def main(config: DictConfig) -> None:
         ),
         dpi=300,
     )
+    timer.lap("plot")
+
+    logger.info("Timings (s): %s", timer.summary())
 
 
 if __name__ == "__main__":
