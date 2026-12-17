@@ -440,7 +440,6 @@ def main(config: DictConfig) -> None:
         ),
         dpi=300,
     )
-    plt.close(fig)
 
     if eval_run is not None:
         # One step per number of added stations, so W&B charts each metric
@@ -469,6 +468,7 @@ def main(config: DictConfig) -> None:
             logger.warning("No placement map at %s; not logging one", map_file)
         link_eval_run_to_source(run_ref, eval_run, job_type="placement_eval")
         eval_run.finish()
+    plt.close(fig)
 
 
 if __name__ == "__main__":

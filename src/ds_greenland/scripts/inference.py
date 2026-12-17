@@ -801,9 +801,9 @@ def main(config: DictConfig) -> None:
             crs=None,
         )
         fig.savefig(os.path.join(figfolder, f"{fname}_avgpred.png"))
-        plt.close(fig) 
         if eval_run is not None:
             eval_run.log({"predictions/avgpred": wandb.Image(fig)})
+        plt.close(fig)
 
         # PIT
         # Randomly select dates
@@ -828,9 +828,9 @@ def main(config: DictConfig) -> None:
         )
 
         fig.savefig(os.path.join(figfolder, f"{fname}_pit_histogram.png"))
-        plt.close(fig)
         if eval_run is not None:
             eval_run.log({"predictions/pit_histogram": wandb.Image(fig)})
+        plt.close(fig)
 
         # Melt maps, parity plot and Gt totals (HIRHAM5 grids only: they need
         # each cell's geographic lon/lat).
