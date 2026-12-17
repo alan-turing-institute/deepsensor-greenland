@@ -440,6 +440,7 @@ def main(config: DictConfig) -> None:
         ),
         dpi=300,
     )
+    plt.close(fig)
 
     if eval_run is not None:
         # One step per number of added stations, so W&B charts each metric

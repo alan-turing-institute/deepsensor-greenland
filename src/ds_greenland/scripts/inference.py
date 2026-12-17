@@ -801,6 +801,7 @@ def main(config: DictConfig) -> None:
             crs=None,
         )
         fig.savefig(os.path.join(figfolder, f"{fname}_avgpred.png"))
+        plt.close(fig) 
         if eval_run is not None:
             eval_run.log({"predictions/avgpred": wandb.Image(fig)})
 
@@ -827,6 +828,7 @@ def main(config: DictConfig) -> None:
         )
 
         fig.savefig(os.path.join(figfolder, f"{fname}_pit_histogram.png"))
+        plt.close(fig)
         if eval_run is not None:
             eval_run.log({"predictions/pit_histogram": wandb.Image(fig)})
 
