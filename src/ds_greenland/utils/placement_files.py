@@ -6,14 +6,21 @@ values), ``<output>/placement/<acq_fn>/NewPlace_<suffix>.csv`` (the new
 placements) and ``<output>/placement/figures/newplacements_<suffix>.jpg`` (their
 map). ``placement_eval.py``, ``placement_compare.py`` and
 ``placement_pareto.py`` read the run's details back from those names
-(`placement_run_fields`, `placement_map_file`), so the format is defined here
-once, next to its parsers.
+(`placement_run_fields`, `placement_run_parameters`, `placement_map_file`),
+so the format is defined here once, next to its parsers.
 """
 
 import os
 
 # Acquisition functions that use no model (the rest are "model-based").
 HEURISTIC_ACQ_FNS = ("Random", "ContextDist")
+# How the run parameters a comparison can filter on or split by appear in the
+# run suffix (`placement_run_suffix`), as `str.format` patterns.
+RUN_PARAMETER_TOKENS = {
+    "n_new": "{}-iter",
+    "search_resolution": "sr{}",
+    "weights": "{}",
+}
 
 
 def placement_run_suffix(
@@ -56,6 +63,28 @@ def placement_run_suffix(
     )
 
 
+def placement_run_parameters(placement_file: str) -> str:
+    """Get a placement run's parameters from one of its output files' names.
+
+    Parameters
+    ----------
+    placement_file : str
+        Path to the file, ``<prefix>_<acq_fn>[_seed<seed>]_<parameters>.<ext>``.
+
+    Returns
+    -------
+    str
+        The ``<parameters>`` part: everything after the acquisition function
+        and seed, e.g. ``"10-iter_sseasonal_e50_sr9_weights-ep95"``.
+
+    """
+    stem = os.path.splitext(os.path.basename(placement_file))[0]
+    tokens = stem.split("_")[2:]  # drop the prefix and the acquisition function
+    if tokens and tokens[0].startswith("seed") and tokens[0][4:].isdigit():
+        tokens = tokens[1:]
+    return "_".join(tokens)
+
+
 def placement_run_fields(placement_file: str) -> dict[str, str | int | bool | None]:
     """Describe the placement run behind one of ``placement.py``'s output files.
 
@@ -74,7 +103,9 @@ def placement_run_fields(placement_file: str) -> dict[str, str | int | bool | No
         ``"acq_fn"``: the acquisition function; ``"seed"``: its seed, or None
         if the name has none; ``"method_type"``: ``"heuristic"`` (for
         `HEURISTIC_ACQ_FNS`) or ``"model-based"``; ``"oracle"``: whether it is
-        an oracle (uses the true field) acquisition function.
+        an oracle (uses the true field) acquisition function; and the
+        `RUN_PARAMETER_TOKENS`: ``"n_new"`` and ``"search_resolution"`` (None
+        if the name has no such token) and ``"weights"`` (the last token).
 
     """
     stem = os.path.splitext(os.path.basename(placement_file))[0]
@@ -84,11 +115,26 @@ def placement_run_fields(placement_file: str) -> dict[str, str | int | bool | No
         (int(t[4:]) for t in tokens[2:] if t.startswith("seed") and t[4:].isdigit()),
         None,
     )
+    params = placement_run_parameters(placement_file).split("_")
+    n_new = next(
+        (
+            int(t.removesuffix("-iter"))
+            for t in params
+            if t.endswith("-iter") and t.removesuffix("-iter").isdigit()
+        ),
+        None,
+    )
+    search_resolution = next(
+        (int(t[2:]) for t in params if t.startswith("sr") and t[2:].isdigit()), None
+    )
     return {
         "acq_fn": acq_fn,
         "seed": seed,
         "method_type": "heuristic" if acq_fn in HEURISTIC_ACQ_FNS else "model-based",
         "oracle": acq_fn.startswith("Oracle"),
+        "n_new": n_new,
+        "search_resolution": search_resolution,
+        "weights": params[-1],
     }
 
 

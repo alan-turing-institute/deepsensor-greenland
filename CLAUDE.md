@@ -142,18 +142,19 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   them and, if `placement_eval.log_wandb`, logging the curves (against `n_added`, with the
   existing-network values under `baseline/`) to a linked W&B evaluation run, plus
   `placement.py`'s map for that run (`placement_map_file`) and the run's `acq_fn`/`seed`/
-  `method_type`/`oracle` (`placement_run_fields`, parsed from the `newplace_file` name) as
-  config fields for grouping runs in W&B. `placement.py`'s output names are built
-  (`placement_run_suffix`) and parsed (`placement_run_fields`, `placement_map_file`) only in
+  `method_type`/`oracle`/`n_new`/`search_resolution`/`weights` (`placement_run_fields`,
+  parsed from the `newplace_file` name) as config fields for grouping runs in W&B.
+  `placement.py`'s output names are built (`placement_run_suffix`) and parsed
+  (`placement_run_fields`, `placement_run_parameters`, `placement_map_file`) only in
   `utils/placement_files.py`, which the placement scripts share — change the format there.
 - **`placement_compare.py`**: loads no model; reads every `placement_eval.py` metrics CSV for
-  one training run and date sampling (optionally one checkpoint, `placement_compare.weights`)
-  and plots RMSE/MAE/NLL against placement iteration with one line per acquisition function
-  (styles in `METHOD_STYLES`, matching the demo's acquisition-comparison figure; multi-seed
-  methods such as Random as a mean with a min–max band), saving the figure and combined
-  curves to the metrics folder and, if `placement_compare.log_wandb`, logging both, plus each
-  method's `placement.py` map (`find_placement_maps`, as `placement_map/<acq_fn>`), to a
-  linked W&B run (job type `placement_compare`).
+  one training run and date sampling and plots RMSE/MAE/NLL against placement iteration, one
+  line per acquisition function (styles in `METHOD_STYLES`, matching the demo's figure;
+  multi-seed methods such as Random as a mean with a min–max band). The curves must share their
+  run parameters (`n_new`, `search_resolution`, `weights`) unless filtered to one value or
+  listed in `split_by` (see `placement_compare.yaml`). Saves the figure and curves to the
+  metrics folder and, if `log_wandb`, logs them plus a `placement.py` map per method (and
+  split value) to a linked W&B run (job type `placement_compare`).
 - **`placement_pareto.py`**: loads no model (`hirham5zarr` only); takes one `placement.py`
   acquisition-function file (`acq_file`) and a cost (`distance2stations`, `distance2border`,
   `elevation` or `albedo`), finds the Pareto-optimal cells trading the two off (`paretoset`),

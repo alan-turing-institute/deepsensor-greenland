@@ -27,6 +27,9 @@ class TestPlacementRunSuffix:
             "seed": 7,
             "method_type": "model-based",
             "oracle": True,
+            "n_new": 5,
+            "search_resolution": 18,
+            "weights": "best-weights-stnval",
         }
 
 
@@ -41,6 +44,9 @@ class TestPlacementRunFields:
                     "seed": 44,
                     "method_type": "heuristic",
                     "oracle": False,
+                    "n_new": 10,
+                    "search_resolution": 9,
+                    "weights": "weights-ep95",
                 },
             ),
             (
@@ -51,6 +57,9 @@ class TestPlacementRunFields:
                     "seed": 42,
                     "method_type": "model-based",
                     "oracle": False,
+                    "n_new": 10,
+                    "search_resolution": 9,
+                    "weights": "weights-ep95",
                 },
             ),
             (
@@ -61,6 +70,9 @@ class TestPlacementRunFields:
                     "seed": None,
                     "method_type": "model-based",
                     "oracle": True,
+                    "n_new": 10,
+                    "search_resolution": 9,
+                    "weights": "weights-ep74",
                 },
             ),
         ],
@@ -73,6 +85,21 @@ class TestPlacementRunFields:
             "NewPlace_ContextDist_seed42_10-iter_sseasonal_e50_sr9_weights-ep95.csv"
         )
         assert fields["method_type"] == "heuristic"
+
+
+class TestPlacementRunParameters:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "NewPlace_Random_seed42_10-iter_sseasonal_e50_sr9_weights-ep95.csv",
+            "NewPlace_OracleRMSE_10-iter_sseasonal_e50_sr9_weights-ep95.csv",
+            "AcqFn_ContextDist_seed42_10-iter_sseasonal_e50_sr9_weights-ep95.nc",
+        ],
+    )
+    def test_leave_out_method_and_seed(self, name):
+        assert pf.placement_run_parameters(f"outputs/abc/placement/x/{name}") == (
+            "10-iter_sseasonal_e50_sr9_weights-ep95"
+        )
 
 
 class TestPlacementMapFile:

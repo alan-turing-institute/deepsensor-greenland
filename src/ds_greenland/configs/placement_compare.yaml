@@ -15,9 +15,15 @@ placement_compare:
   # <output_dir>/<run_id>/placement/metrics/<method>_e<every>/
   temporal_subsampling_method: "seasonal"
   temporal_subsampling_every: 50
-  # Only use curves from this checkpoint (the last "_" token of the file names,
-  # e.g. "weights-ep74"); null = all, which must then share one checkpoint.
-  weights: null
+  # Run parameters (from the file names). The plot needs each to have one value
+  # among the curves, after its filter, unless it's in split_by. null = no filter.
+  n_new: null # "<n>-iter" token
+  search_resolution: null # "sr<n>" token
+  weights: null # checkpoint, the last token, e.g. "weights-ep74"
+  # Plot these run parameters' values as separate lines instead (any of the above;
+  # a list, or one name).
+  split_by: []
+  split_layout: rows # "rows" (a row of panels per value) or "overlay" (one row; > 4 values warns)
   metrics: ["rmse", "mae", "nll"] # One panel each, from placement_eval.py's CSV columns
   log_wandb: true # Log the comparison to W&B, linked to the training run (run_ref)
   wandb_project: "placement-eval"

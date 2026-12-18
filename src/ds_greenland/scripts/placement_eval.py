@@ -91,7 +91,8 @@ def main(config: DictConfig) -> None:
             `~ds_greenland.utils.wandb_utils.init_eval_run` and
             `~ds_greenland.utils.wandb_utils.link_eval_run_to_source`): the
             settings (plus `placement_run_fields`' ``acq_fn``/``seed``/
-            ``method_type``/``oracle``, for grouping runs), each metric per
+            ``method_type``/``oracle``/``n_new``/``search_resolution``/
+            ``weights``, for grouping runs), each metric per
             number of added stations (``n_added``), ``placement.py``'s map of
             the placements (`placement_map_file`, if it exists),
             the existing-network values under ``baseline/``, the metrics table
