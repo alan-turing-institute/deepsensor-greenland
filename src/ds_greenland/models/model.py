@@ -11,11 +11,59 @@ from deepsensor.model import ConvNP
 from omegaconf import DictConfig
 
 from ds_greenland.models.film import folded_state_dict, load_folded_state_dict
-from ds_greenland.models.mdn import MDNZIGammaConvNP, install_mdn_zigamma_likelihood
+from ds_greenland.models.mdn import (
+    ZERO_INFLATED_LIKELIHOODS,
+    MDNZIGammaConvNP,
+    install_mdn_zigamma_likelihood,
+)
 from ds_greenland.utils.config import to_plain
 from ds_greenland.utils.model import get_available_device
 
 logger = logging.getLogger(__name__)
+
+
+def check_task_loader_compatible(
+    model_config: dict[str, Any], task_loader: TaskLoader
+) -> None:
+    """Check a task loader has the context/target structure a saved model expects.
+
+    Parameters
+    ----------
+    model_config : dict[str, Any]
+        The model's saved config (``model_config.json``).
+    task_loader : deepsensor.data.TaskLoader
+        Task loader the model is about to be rebuilt with.
+
+    Raises
+    ------
+    ValueError
+        If the number of context sets, the number of variables in any of them,
+        the target dimension or the auxiliary-at-target dimension differs from
+        the saved model's.
+
+    """
+    expected = {
+        "dim_yc": list(model_config["dim_yc"]),
+        "dim_yt": model_config["dim_yt"],
+        "dim_aux_t": model_config["dim_aux_t"],
+    }
+    actual = {
+        "dim_yc": list(task_loader.context_dims),
+        "dim_yt": sum(task_loader.target_dims),
+        "dim_aux_t": task_loader.aux_at_target_dims,
+    }
+    mismatches = [
+        f"{key}: model {expected[key]}, data {actual[key]}"
+        for key in expected
+        if expected[key] != actual[key]
+    ]
+    if mismatches:
+        raise ValueError(
+            "The data doesn't match the saved model's inputs/outputs ("
+            + "; ".join(mismatches)
+            + "). The experiment's data.context_var_IDs, data.target_var_IDs and "
+            "dataloader.context_delta_t must have the same structure as the model's."
+        )
 
 
 class DeepSensorModel:
@@ -82,9 +130,11 @@ class DeepSensorModel:
 
         if model_config["likelihood"] == "mdn-zigamma":
             install_mdn_zigamma_likelihood(model_config["mixture_components"])
-            convnp_cls = MDNZIGammaConvNP
-        else:
-            convnp_cls = ConvNP
+        convnp_cls = (
+            MDNZIGammaConvNP
+            if model_config["likelihood"] in ZERO_INFLATED_LIKELIHOODS
+            else ConvNP
+        )
 
         # Initialize ConvNP model, capturing verbose print() output into logger
         buf = io.StringIO()

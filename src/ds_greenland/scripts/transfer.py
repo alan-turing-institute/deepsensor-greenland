@@ -30,10 +30,10 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 
 from ds_greenland.models import DeepSensorModel
 from ds_greenland.models.film import add_film_layers
-from ds_greenland.scripts.inference import download_wandb_file
 from ds_greenland.scripts.interpolation import prepare_training_data
 from ds_greenland.training import Trainer
 from ds_greenland.utils.config import to_plain
+from ds_greenland.utils.wandb_utils import download_wandb_file
 
 logger = logging.getLogger(__name__)
 

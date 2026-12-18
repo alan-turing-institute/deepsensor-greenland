@@ -1,6 +1,8 @@
 import pytest
 import torch
+from omegaconf import OmegaConf
 
+from ds_greenland.models.mdn import MDNZIGammaConvNP
 from ds_greenland.models.model import DeepSensorModel
 
 
@@ -22,6 +24,18 @@ class TestBuildModel:
 
         assert built is model.model
         assert model.task_loader is task_loader
+
+    def test_bernoulli_gamma_builds_mdn_zigamma_convnp(self, tiny_dp_and_task_loader):
+        # placement.py's occurrence-entropy acquisition functions need
+        # MDNZIGammaConvNP's `p_zero`, which also works for bernoulli-gamma.
+        data_processor, task_loader, _ = tiny_dp_and_task_loader
+        config = OmegaConf.create(
+            {"model": {"unet_channels": [4, 4], "likelihood": "bernoulli-gamma"}}
+        )
+
+        built = DeepSensorModel(config).build_model(data_processor, task_loader)
+
+        assert isinstance(built, MDNZIGammaConvNP)
 
 
 class TestCountParameters:

@@ -52,11 +52,18 @@ from plum import dispatch
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ZERO_INFLATED_LIKELIHOODS",
     "GammaMixture",
     "MDNZIGammaConvNP",
     "ZIGammaMixtureLikelihood",
     "install_mdn_zigamma_likelihood",
 ]
+
+# Likelihoods (used for surface melt) that need `MDNZIGammaConvNP`'s extra methods
+# (`p_zero`/`occurrence_entropy`/...); every other likelihood gets deepsensor's default
+# `ConvNP`. "bernoulli-gamma" shares "mdn-zigamma"'s SpikesSlab outer mixture, so those
+# methods work for it too.
+ZERO_INFLATED_LIKELIHOODS = ("mdn-zigamma", "bernoulli-gamma")
 
 
 def _bernoulli_entropy(p: np.ndarray) -> np.ndarray:
@@ -413,7 +420,7 @@ class MDNZIGammaConvNP(ConvNP):
         # `mixture_components` is ds_greenland/`install_mdn_zigamma_likelihood`-specific
         # config, not a `neuralprocesses.construct_convgnp` argument -- pop it before
         # delegating, then restore it into `self.config` so it round-trips through
-        # `model_config.json` for later reloads (see `placement.py::load_wandb_model`).
+        # `model_config.json` for later reloads (see `utils/wandb_utils.py::load_wandb_model`).
         mixture_components = kwargs.pop("mixture_components", None)
         super().__init__(data_processor, task_loader, *args, **kwargs)
         if mixture_components is not None:
