@@ -851,8 +851,8 @@ def grid_metric_maps_plot(
 
     """
     panels = {
-        "rmse": ("RMSE", "viridis"),
-        "mae": ("MAE", "viridis"),
+        "rmse": ("RMSE", "seismic"),
+        "mae": ("MAE", "seismic"),
         "avgstd": ("Average std", "Blues"),
     }
     fig, axes = plt.subplots(
