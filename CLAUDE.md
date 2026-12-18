@@ -63,6 +63,16 @@ consumes. Which subclass to instantiate is selected at runtime from `config["dat
 `scripts/interpolation.py`, `scripts/inference.py`, `scripts/placement.py`, and
 `scripts/placement_eval.py`.
 
+The HIRHAM5 Zarr stores are written in chunks of 2048 days × every land point (`save_chunks` in
+`configs/hirham5_create_basefile.yaml`), so per-date reads are expensive: a lazily built task
+re-reads and decompresses those chunks (~80 s per task). `HIRHAM5ZarrDataLoader` therefore opens
+them via `open_hirham5_store` in `HIRHAM5_ZARR_CHUNKS` (256-day pieces, all of `z` — measured
+fastest; see the comment there), and with `dataloader.load_into_memory` (on in `hirham5zarr.yaml`)
+`get_dataproc_taskload` loads the task loader's selected dates into memory once. This matters when
+a fitted `DataProcessor` is passed in (`transfer.py`, `inference.py`, `placement.py`): fitting a
+new one already loads the data it fits on, since DeepSensor's `DataProcessor` calls `.load()` to
+compute statistics.
+
 ### Model (`models/model.py`)
 
 `DeepSensorModel` wraps a DeepSensor `ConvNP`, built from a `DataProcessor` + `TaskLoader` and a
@@ -71,7 +81,13 @@ consumes. Which subclass to instantiate is selected at runtime from `config["dat
 training and prediction logic live elsewhere (`training/trainer.py`, `utils/model.py`) and largely
 bypass this wrapper by calling the underlying `ConvNP` directly. `build_model` builds an
 `MDNZIGammaConvNP` (extra `p_zero`/`occurrence_entropy`/... methods) for the likelihoods in
-`models/mdn.py`'s `ZERO_INFLATED_LIKELIHOODS`, and deepsensor's `ConvNP` otherwise.
+`models/mdn.py`'s `ZERO_INFLATED_LIKELIHOODS`, and deepsensor's `ConvNP` otherwise. The exception
+to bypassing the wrapper is checkpoints:
+always save/load weights with `DeepSensorModel.save_model`/`load_model`, never
+`torch.save(model.model.state_dict())`. `models/film.py`'s FiLM adapters (used by `transfer.py`'s
+`method: film`) add parameters to the UNet, and `save_model` folds them into the convolutions they
+follow (`folded_state_dict`), so every checkpoint stays a plain `ConvNP` state dict that a model
+rebuilt from `model_config.json` (`inference.py`, `placement.py`, chained transfers) can load.
 
 ### Training (`training/trainer.py`, `utils/training.py`)
 
@@ -110,7 +126,7 @@ warning instead of failing the evaluation). `inference.py` and `placement_eval.p
 both, behind `inference.log_wandb` / `placement_eval.log_wandb` (job types `inference` /
 `placement_eval`; by default in the `turing-giant` entity's `present-eval` / `placement-eval`
 projects respectively).
-`MODEL_CONFIG_FILE`/`DATA_PROCESSOR_CONFIG_FILE` name the files `Trainer` writes to each run and
+`MODEL_CONFIG_FILE`/`DATA_PROCESSOR_CONFIG_FILE`/`RUN_CONFIG_FILE` name the files `Trainer` writes to each run and
 the loaders read back — use these constants rather than the literal filenames. Training-loop-specific
 W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in `Trainer`.
 
@@ -163,6 +179,21 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   `placement_pareto.log_wandb`, it logs that figure, the sites table (`pareto_sites_table`)
   and `n_pareto`/`n_ranks` to a linked W&B run (job type `placement_pareto`, with `acq_fn`/
   `cost` as config fields). Its sites aren't in `placement_eval.py`'s `newplace_file` format.
+- **`transfer.py`**: transfer learning — fetches a pretrained run from W&B (`transfer.run_ref`,
+  via `fetch_run_files`; its own run is started with `init_wandb_run`),
+  rebuilds its exact architecture by passing its saved `model_config.json` (every
+  `construct_neural_process` argument, incl. `internal_density`) back to `ConvNP` (replacing the
+  experiment's `model` section), normalises the selected experiment's dataset with the pretrained
+  `DataProcessor`, checks the context/target structure (`check_task_loader_compatible`) and
+  time offsets (`check_context_delta_t`) match, and logs/warns
+  about how its variables pair by position with the pretrained run's `run_config.yaml`
+  (`check_variable_order`; names may differ across sources, so only apparent reordering warns),
+  sets what to train per `transfer.method` (`prepare_for_fine_tuning`: `full` = every parameter
+  except optional name-prefix `freeze`s; `film` = freeze everything and train only FiLM layers
+  added to the UNet, see `models/film.py`), logs a zero-shot baseline (and, via
+  `Trainer.set_baseline`, saves the pretrained weights as the epoch-0 best checkpoint, so
+  fine-tuning has to beat them), and fine-tunes with `Trainer`. It reuses `interpolation.py`'s `prepare_training_data` (dates → data → stations →
+  task streams) rather than copying it, so fixes there apply to both.
 
 These scripts all follow the same shape: parse config/CLI args → build the source-specific data
 loader → sample dates (`"seasonal"`, a Gaussian-weighted-by-day-of-year subsample, or
@@ -246,8 +277,9 @@ melt in mm w.e. per day).
 ### Configuration
 
 Every script is a Hydra entry point composing its config from `src/ds_greenland/configs/`:
-`base.yaml`/`inference.yaml`/`placement.yaml`/`placement_eval.yaml`/`placement_compare.yaml` are the per-script entry configs (each defaulting
-to one `experiment`). `configs/experiment/{carra2,hirham5}{,_debug}.yaml` each hold their own
+`base.yaml`/`inference.yaml`/`placement.yaml`/`placement_eval.yaml`/`placement_compare.yaml`/`transfer.yaml`
+are the per-script entry configs (each defaulting to one `experiment`).
+`configs/experiment/{carra2,hirham5}{,_debug}.yaml` each hold their own
 `data`/`dataloader` section plus the `model`/`training`/`logging`/`visualization` values that
 differ for that source; scalars identical across every source (optimizer/scheduler settings,
 most of `logging`/`visualization`, ...) live once in `configs/experiment/common.yaml`, which
@@ -260,9 +292,9 @@ fields that differ (paths, date ranges, epoch counts, ...). Because `hirham5zarr
 from `hirham5zarr` rather than from `hirham5_debug`, its debug-scale overrides (dates,
 `model`/`training` sizing, W&B log frequency) are a near-verbatim copy of `hirham5_debug.yaml`'s
 rather than inherited from it — keep the two in sync by hand if debug scale changes.
-`inference.yaml`/`placement.yaml`/`placement_eval.yaml` additionally carry an
-`inference:`/`placement:`/`placement_eval:` section for that script's run-specific parameters
-(`run_ref`, `acq_fn`, `n_new`, `newplace_file`, ...). Config sections map directly onto the pipeline stages above: `data` (source +
+`inference.yaml`/`placement.yaml`/`placement_eval.yaml`/`transfer.yaml` additionally carry an
+`inference:`/`placement:`/`placement_eval:`/`transfer:` section for that script's run-specific
+parameters (`run_ref`, `acq_fn`, `n_new`, `newplace_file`, `freeze`, ...). Config sections map directly onto the pipeline stages above: `data` (source +
 paths/dates), `dataloader` (sampling strategy/frequency), `model` (ConvNP architecture), `training`
 (optimizer/scheduler/checkpointing), `logging` (W&B), `visualization`.
 
@@ -275,7 +307,7 @@ keep their own local `data/...` paths. A new top-level config needs the same `pa
 and a new data path should be written relative to `${paths.root}`.
 
 Python logging for every entry point is configured by Hydra, not in the scripts: each top-level
-config (`base`/`inference`/`placement`/`placement_eval`) selects `override hydra/job_logging:
+config (`base`/`inference`/`placement`/`placement_eval`/`transfer`) selects `override hydra/job_logging:
 ds_greenland` (`configs/hydra/job_logging/ds_greenland.yaml`), which logs to the console and to
 `<hydra output dir>/<script>.log` at the level in `logging.log_level`. Scripts just call
 `logging.getLogger(__name__)` — don't add `logging.basicConfig` (it's a no-op once Hydra has

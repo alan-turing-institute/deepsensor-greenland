@@ -15,6 +15,7 @@ ENTRY_CONFIGS = [
     "placement",
     "placement_eval",
     "placement_compare",
+    "transfer",
 ]
 EXPERIMENTS = sorted(
     p.stem for p in (CONFIG_DIR / "experiment").glob("*.yaml") if p.stem != "common"

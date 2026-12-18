@@ -2,8 +2,9 @@
 
 Covers starting a new W&B run from the ``logging.wandb`` config section, and
 fetching/rebuilding a trained model from the files a training run logged
-(see `Trainer`, which writes `MODEL_CONFIG_FILE` and
-`DATA_PROCESSOR_CONFIG_FILE` to the run's ``files/`` directory).
+(see `Trainer`, which writes `MODEL_CONFIG_FILE`,
+`DATA_PROCESSOR_CONFIG_FILE` and `RUN_CONFIG_FILE` to the run's ``files/``
+directory).
 """
 
 import glob
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_CONFIG_FILE = "model_config.json"
 DATA_PROCESSOR_CONFIG_FILE = "data_processor_config.json"
+RUN_CONFIG_FILE = "run_config.yaml"
 
 
 def wandb_enabled(config: DictConfig) -> bool:
@@ -47,7 +49,11 @@ def wandb_enabled(config: DictConfig) -> bool:
     return bool(config["logging"].get("wandb", {}).get("enabled", False))
 
 
-def init_wandb_run(config: DictConfig, run_config: dict[str, Any] | None = None) -> Run:
+def init_wandb_run(
+    config: DictConfig,
+    run_config: dict[str, Any] | None = None,
+    tags: list[str] | None = None,
+) -> Run:
     """Start a new W&B run configured from ``config["logging"]["wandb"]``.
 
     Parameters
@@ -60,6 +66,9 @@ def init_wandb_run(config: DictConfig, run_config: dict[str, Any] | None = None)
     run_config : dict[str, Any] | None, optional
         Extra entries merged into the logged run config (e.g.
         ``{"model_parameters": ...}``). Default is None.
+    tags : list[str] | None, optional
+        Extra tags added after ``logging.wandb.tags`` (e.g.
+        ``["transfer-learning"]``). Default is None.
 
     Returns
     -------
@@ -72,7 +81,7 @@ def init_wandb_run(config: DictConfig, run_config: dict[str, Any] | None = None)
         project=wandb_cfg.get("project", "deepsensor-spatial-interpolation"),
         entity=wandb_cfg.get("entity"),
         name=wandb_cfg.get("name"),
-        tags=wandb_cfg.get("tags", []),
+        tags=[*wandb_cfg.get("tags", []), *(tags or [])],
         notes=wandb_cfg.get("notes", ""),
         config={
             "model": to_plain(config["model"]),

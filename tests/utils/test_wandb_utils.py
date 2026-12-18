@@ -86,6 +86,11 @@ class TestInitWandbRun:
 
         assert fake_wandb_init[0]["config"]["model_parameters"] == 42
 
+    def test_adds_extra_tags_after_configured_ones(self, wandb_config, fake_wandb_init):
+        wu.init_wandb_run(wandb_config, tags=["transfer-learning"])
+
+        assert fake_wandb_init[0]["tags"] == ["a", "transfer-learning"]
+
     def test_defaults_when_logging_settings_missing(
         self, wandb_config, fake_wandb_init
     ):
@@ -240,6 +245,21 @@ class TestFetchRunFiles:
 
         assert files_path == os.path.join(
             "wandb", "run-20260101_000000-abc123", "files"
+        )
+        assert downloads == []
+
+    def test_uses_newest_local_run_dir(self, tmp_path, monkeypatch, downloads):
+        monkeypatch.chdir(tmp_path)
+        for name in ["run-20260101_000000-abc123", "run-20260201_000000-abc123"]:
+            files_dir = tmp_path / "wandb" / name / "files"
+            files_dir.mkdir(parents=True)
+            for f in self.FILES:
+                (files_dir / f).touch()
+
+        files_path = wu.fetch_run_files("ent/proj/abc123", self.FILES)
+
+        assert files_path == os.path.join(
+            "wandb", "run-20260201_000000-abc123", "files"
         )
         assert downloads == []
 
