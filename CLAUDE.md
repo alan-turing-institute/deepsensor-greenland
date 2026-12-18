@@ -126,7 +126,7 @@ warning instead of failing the evaluation). `inference.py` and `placement_eval.p
 both, behind `inference.log_wandb` / `placement_eval.log_wandb` (job types `inference` /
 `placement_eval`; by default in the `turing-giant` entity's `present-eval` / `placement-eval`
 projects respectively).
-`MODEL_CONFIG_FILE`/`DATA_PROCESSOR_CONFIG_FILE` name the files `Trainer` writes to each run and
+`MODEL_CONFIG_FILE`/`DATA_PROCESSOR_CONFIG_FILE`/`RUN_CONFIG_FILE` name the files `Trainer` writes to each run and
 the loaders read back — use these constants rather than the literal filenames. Training-loop-specific
 W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in `Trainer`.
 
@@ -179,7 +179,8 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   `placement_pareto.log_wandb`, it logs that figure, the sites table (`pareto_sites_table`)
   and `n_pareto`/`n_ranks` to a linked W&B run (job type `placement_pareto`, with `acq_fn`/
   `cost` as config fields). Its sites aren't in `placement_eval.py`'s `newplace_file` format.
-- **`transfer.py`**: transfer learning — fetches a pretrained run from W&B (`transfer.run_ref`),
+- **`transfer.py`**: transfer learning — fetches a pretrained run from W&B (`transfer.run_ref`,
+  via `fetch_run_files`; its own run is started with `init_wandb_run`),
   rebuilds its exact architecture by passing its saved `model_config.json` (every
   `construct_neural_process` argument, incl. `internal_density`) back to `ConvNP` (replacing the
   experiment's `model` section), normalises the selected experiment's dataset with the pretrained

@@ -62,7 +62,8 @@ def check_task_loader_compatible(
             "The data doesn't match the saved model's inputs/outputs ("
             + "; ".join(mismatches)
             + "). The experiment's data.context_var_IDs, data.target_var_IDs and "
-            "dataloader.context_delta_t must have the same structure as the model's."
+            "dataloader.context_delta_t must have the same structure (number of "
+            "context sets, variables per set, time offsets) as the model's."
         )
 
 

@@ -45,6 +45,7 @@ from ds_greenland.utils.model import (
 from ds_greenland.utils.wandb_utils import (
     DATA_PROCESSOR_CONFIG_FILE,
     MODEL_CONFIG_FILE,
+    RUN_CONFIG_FILE,
     init_wandb_run,
     wandb_enabled,
 )
@@ -256,7 +257,7 @@ class Trainer:
             "wandb_run must already be initialized by the caller"
         )
         logger.info("Saving run config")
-        config_fpath = os.path.join(self.local_save_dir, "run_config.yaml")
+        config_fpath = os.path.join(self.local_save_dir, RUN_CONFIG_FILE)
         OmegaConf.save(self.config, config_fpath, resolve=True)
         wandb.save(config_fpath, base_path=self.wandb_run.dir)
 

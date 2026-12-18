@@ -2,7 +2,6 @@
 
 import copy
 import json
-import os
 from typing import Any, ClassVar
 
 import numpy as np
@@ -139,9 +138,7 @@ class TestCheckTaskLoaderCompatible:
         dates = tiny_dp_and_task_loader[2]
         ds = data_processor(_grid_ds(5, dates))
 
-        with pytest.raises(
-            ValueError, match=r"dim_yc: pretrained \[1\], new dataset \[1, 1\]"
-        ):
+        with pytest.raises(ValueError, match=r"dim_yc: model \[1\], data \[1, 1\]"):
             tr.check_task_loader_compatible(
                 pretrained.config, TaskLoader(context=[ds, ds], target=ds)
             )
@@ -153,7 +150,7 @@ class TestCheckTaskLoaderCompatible:
         dates = tiny_dp_and_task_loader[2]
         ds = data_processor(_grid_ds(5, dates, n_vars=2))
 
-        with pytest.raises(ValueError, match="dim_yt: pretrained 1, new dataset 2"):
+        with pytest.raises(ValueError, match="dim_yt: model 1, data 2"):
             tr.check_task_loader_compatible(
                 pretrained.config, TaskLoader(context=ds["var"], target=ds)
             )
@@ -330,47 +327,6 @@ class TestMeanTaskLoss:
         assert isinstance(loss, float)
         assert loss == pytest.approx(expected)
         assert all(p.grad is None for p in model.model.parameters())
-
-
-class TestFetchPretrainedFiles:
-    RUN_REF = "entity/project/abc123"
-    WEIGHTS = "best-weights.pt"
-    FILES = (tr.MODEL_CONFIG_FILE, tr.DATA_PROCESSOR_CONFIG_FILE, WEIGHTS)
-
-    def _make_run_dir(self, name, files):
-        path = os.path.join("wandb", name, "files")
-        os.makedirs(path)
-        for f in files:
-            open(os.path.join(path, f), "w").close()
-        return path
-
-    def test_reuses_newest_complete_local_copy(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        self._make_run_dir("run-20260101_000000-abc123", self.FILES)
-        newest = self._make_run_dir("run-20260201_000000-abc123", self.FILES)
-
-        def no_download(*args):
-            raise AssertionError("should not download")
-
-        monkeypatch.setattr(tr, "download_wandb_file", no_download)
-
-        assert tr.fetch_pretrained_files(self.RUN_REF, self.WEIGHTS) == newest
-
-    @pytest.mark.parametrize("local_files", [None, FILES[:2]])
-    def test_downloads_when_missing_or_incomplete(
-        self, tmp_path, monkeypatch, local_files
-    ):
-        monkeypatch.chdir(tmp_path)
-        if local_files is not None:
-            self._make_run_dir("run-20260101_000000-abc123", local_files)
-        calls = []
-        monkeypatch.setattr(tr, "download_wandb_file", lambda *args: calls.append(args))
-
-        files_path = tr.fetch_pretrained_files(self.RUN_REF, self.WEIGHTS)
-
-        root = os.path.join("wandb", "run-abc123")
-        assert files_path == os.path.join(root, "files")
-        assert calls == [(self.RUN_REF, root, f) for f in self.FILES]
 
 
 class TestFetchPretrainedRunConfig:

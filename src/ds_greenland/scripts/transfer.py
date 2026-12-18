@@ -10,7 +10,6 @@ so ``inference.py``/``placement.py`` (and this script, to chain transfers) can
 load the fine-tuned model from its new run.
 """
 
-import glob
 import json
 import logging
 import os
@@ -21,8 +20,7 @@ import deepsensor.torch  # noqa: F401
 import hydra
 import numpy as np
 import torch
-import wandb
-from deepsensor.data import DataProcessor, Task, TaskLoader
+from deepsensor.data import DataProcessor, Task
 from deepsensor.model import ConvNP
 from deepsensor.model.defaults import compute_greatest_data_density
 from deepsensor.train import set_gpu_default_device
@@ -30,55 +28,23 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 
 from ds_greenland.models import DeepSensorModel
 from ds_greenland.models.film import add_film_layers
+from ds_greenland.models.model import check_task_loader_compatible
 from ds_greenland.scripts.interpolation import prepare_training_data
 from ds_greenland.training import Trainer
 from ds_greenland.utils.config import to_plain
-from ds_greenland.utils.wandb_utils import download_wandb_file
+from ds_greenland.utils.wandb_utils import (
+    DATA_PROCESSOR_CONFIG_FILE,
+    MODEL_CONFIG_FILE,
+    RUN_CONFIG_FILE,
+    download_wandb_file,
+    fetch_run_files,
+    init_wandb_run,
+    wandb_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
-MODEL_CONFIG_FILE = "model_config.json"
-DATA_PROCESSOR_CONFIG_FILE = "data_processor_config.json"
-RUN_CONFIG_FILE = "run_config.yaml"
 TRANSFER_METHODS = ("full", "film")
-
-
-def fetch_pretrained_files(run_ref: str, weights_filename: str) -> str:
-    """Return a local directory holding a W&B run's model config, data processor and weights.
-
-    Reuses the newest local ``wandb/run*<run_id>/files`` directory if it already
-    holds all three files; otherwise downloads them into
-    ``wandb/run-<run_id>/files``.
-
-    Parameters
-    ----------
-    run_ref : str
-        Fully qualified W&B run reference, e.g. ``"entity/project/run_id"``.
-    weights_filename : str
-        Name of the weights checkpoint within the run's files (e.g.
-        ``"best-weights.pt"``).
-
-    Returns
-    -------
-    str
-        Directory containing ``model_config.json``,
-        ``data_processor_config.json`` and `weights_filename`.
-
-    """
-    run_id = run_ref.split("/")[-1]
-    target_files = [MODEL_CONFIG_FILE, DATA_PROCESSOR_CONFIG_FILE, weights_filename]
-
-    cached = sorted(glob.glob(os.path.join("wandb", f"run*{run_id}", "files")))
-    if cached and all(
-        os.path.exists(os.path.join(cached[-1], f)) for f in target_files
-    ):
-        return cached[-1]
-
-    root_path = os.path.join("wandb", f"run-{run_id}")
-    os.makedirs(root_path, exist_ok=True)
-    for f in target_files:
-        download_wandb_file(run_ref, root_path, f)
-    return os.path.join(root_path, "files")
 
 
 def load_pretrained_model_config(path: str) -> dict[str, Any]:
@@ -103,51 +69,6 @@ def load_pretrained_model_config(path: str) -> dict[str, Any]:
     return config
 
 
-def check_task_loader_compatible(
-    model_config: dict[str, Any], task_loader: TaskLoader
-) -> None:
-    """Check the new dataset has the context/target structure the pretrained model expects.
-
-    Parameters
-    ----------
-    model_config : dict[str, Any]
-        The pretrained model's config (see `load_pretrained_model_config`).
-    task_loader : deepsensor.data.TaskLoader
-        Task loader built from the new dataset.
-
-    Raises
-    ------
-    ValueError
-        If the number of context sets, the number of variables in any of them,
-        the target dimension or the auxiliary-at-target dimension differs from
-        the pretrained model's.
-
-    """
-    expected = {
-        "dim_yc": list(model_config["dim_yc"]),
-        "dim_yt": model_config["dim_yt"],
-        "dim_aux_t": model_config["dim_aux_t"],
-    }
-    actual = {
-        "dim_yc": list(task_loader.context_dims),
-        "dim_yt": sum(task_loader.target_dims),
-        "dim_aux_t": task_loader.aux_at_target_dims,
-    }
-    mismatches = [
-        f"{key}: pretrained {expected[key]}, new dataset {actual[key]}"
-        for key in expected
-        if expected[key] != actual[key]
-    ]
-    if mismatches:
-        raise ValueError(
-            "The new dataset doesn't match the pretrained model's inputs/outputs ("
-            + "; ".join(mismatches)
-            + "). Its experiment's data.context_var_IDs, data.target_var_IDs and "
-            "dataloader.context_delta_t must have the same structure (number of "
-            "context sets, variables per set, time offsets) as the pretrained run's."
-        )
-
-
 def fetch_pretrained_run_config(run_ref: str, files_path: str) -> str | None:
     """Return the local path of a W&B run's ``run_config.yaml``, if it has one.
 
@@ -160,7 +81,7 @@ def fetch_pretrained_run_config(run_ref: str, files_path: str) -> str | None:
     run_ref : str
         Fully qualified W&B run reference, e.g. ``"entity/project/run_id"``.
     files_path : str
-        The run's local files directory (from `fetch_pretrained_files`).
+        The run's local files directory (from `~ds_greenland.utils.wandb_utils.fetch_run_files`).
 
     Returns
     -------
@@ -525,8 +446,9 @@ def main(config: DictConfig) -> None:
 
     # Fetch the pretrained run first: its architecture replaces the experiment's
     # `model` section, which W&B records below and `Trainer` reads.
-    files_path = fetch_pretrained_files(run_ref, weights_fn)
-    logger.info("Loading pretrained run %s from: %s", run_ref, files_path)
+    files_path = fetch_run_files(
+        run_ref, [MODEL_CONFIG_FILE, DATA_PROCESSOR_CONFIG_FILE, weights_fn]
+    )
     pretrained_model_config = load_pretrained_model_config(
         os.path.join(files_path, MODEL_CONFIG_FILE)
     )
@@ -551,24 +473,12 @@ def main(config: DictConfig) -> None:
 
     # Initialize W&B early to track the full run (data loading, model build, training)
     wandb_run = None
-    use_wandb = config["logging"].get("wandb", {}).get("enabled", False)
-    if use_wandb and not resume:
-        wandb_cfg = config["logging"]["wandb"]
-        wandb_run = wandb.init(
-            project=wandb_cfg.get("project", "deepsensor-spatial-interpolation"),
-            entity=wandb_cfg.get("entity"),
-            name=wandb_cfg.get("name"),
-            tags=[*wandb_cfg.get("tags", []), "transfer-learning"],
-            notes=wandb_cfg.get("notes", ""),
-            config={
-                "model": to_plain(config["model"]),
-                "training": to_plain(config["training"]),
-                "data": to_plain(config["data"]),
-                "transfer": to_plain(transfer_config),
-            },
+    if wandb_enabled(config) and not resume:
+        wandb_run = init_wandb_run(
+            config,
+            run_config={"transfer": to_plain(transfer_config)},
+            tags=["transfer-learning"],
         )
-        logger.info("Initialized W&B run: %s", wandb_run.name)
-        logger.info("W&B URL: %s", wandb_run.url)
 
     logger.info(
         "Active devices before updating default: %s", torch.get_default_device()
