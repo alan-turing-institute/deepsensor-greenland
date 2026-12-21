@@ -105,6 +105,12 @@ filterwarnings = [
   # anyio's pytest plugin still imports `_pytest.python.CallSpec2`, renamed to
   # `CallSpec` in pytest 9.2; not actionable from ds_greenland.
   "ignore:_pytest.python.CallSpec2.*:pytest.PytestRemovedIn10Warning",
+  # uncertainty_toolbox 0.1.1 has a "\%" string in viz.py,
+  # which warns when first compiled (e.g. a fresh CI install with no .pyc;
+  # DeprecationWarning on 3.11, SyntaxWarning from 3.12) and
+  # "error" above turns into a SyntaxError on import. Not module-scoped: a
+  # compile-time warning's module is the file path, not the package name.
+  "ignore:invalid escape sequence",
 ]
 log_cli_level = "INFO"
 testpaths = [
