@@ -13,6 +13,10 @@ placement_pareto:
   acq_file: "outputs/vloyijco/placement/ExpectedOccurrenceEntropyReduction/AcqFn_ExpectedOccurrenceEntropyReduction_10-iter_sseasonal_e50_sr9_weights-ep95.nc"
   cost: "distance2stations" # distance2stations, distance2border, elevation, albedo
   output_dir: "outputs"
+  log_wandb: true # Log the Pareto figure and sites to W&B, linked to the training run (run_ref)
+  wandb_project: "placement-eval"
+  wandb_entity: "turing-giant" # null = the training run's entity
+  wandb_name: null # Run name (null = auto-generated)
 
   #distance2stations specific parameters, ignore if cost is not distance2stations
   distance2stations_file: "outputs/vloyijco/placement/ContextDist/AcqFn_ContextDist_10-iter_sseasonal_e50_sr9_weights-ep95.nc"

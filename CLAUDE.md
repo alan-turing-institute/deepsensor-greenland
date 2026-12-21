@@ -60,7 +60,18 @@ a loaded dataset into a DeepSensor `DataProcessor` (normalization) and `TaskLoad
 sampling) — this triple (`dataset, data_processor, task_loader`) is what every downstream script
 consumes. Which subclass to instantiate is selected at runtime from `config["data"]["source"]`
 (`"carra2"`, `"hirham5"`, `"hirham5zarr"`) — this three-way branch is duplicated verbatim across
-`scripts/interpolation.py`, `scripts/inference.py`, and `scripts/placement.py`.
+`scripts/interpolation.py`, `scripts/inference.py`, `scripts/placement.py`, and
+`scripts/placement_eval.py`.
+
+The HIRHAM5 Zarr stores are written in chunks of 2048 days × every land point (`save_chunks` in
+`configs/hirham5_create_basefile.yaml`), so per-date reads are expensive: a lazily built task
+re-reads and decompresses those chunks (~80 s per task). `HIRHAM5ZarrDataLoader` therefore opens
+them via `open_hirham5_store` in `HIRHAM5_ZARR_CHUNKS` (256-day pieces, all of `z` — measured
+fastest; see the comment there), and with `dataloader.load_into_memory` (on in `hirham5zarr.yaml`)
+`get_dataproc_taskload` loads the task loader's selected dates into memory once. This matters when
+a fitted `DataProcessor` is passed in (`transfer.py`, `inference.py`, `placement.py`): fitting a
+new one already loads the data it fits on, since DeepSensor's `DataProcessor` calls `.load()` to
+compute statistics.
 
 ### Model (`models/model.py`)
 
@@ -68,7 +79,15 @@ consumes. Which subclass to instantiate is selected at runtime from `config["dat
 `config["model"]` dict (architecture: `unet_channels`, `unet_kernels`, `likelihood`,
 `num_basis_functions`, ...). It only handles model construction/parameter counting; actual
 training and prediction logic live elsewhere (`training/trainer.py`, `utils/model.py`) and largely
-bypass this wrapper by calling the underlying `ConvNP` directly.
+bypass this wrapper by calling the underlying `ConvNP` directly. `build_model` builds an
+`MDNZIGammaConvNP` (extra `p_zero`/`occurrence_entropy`/... methods) for the likelihoods in
+`models/mdn.py`'s `ZERO_INFLATED_LIKELIHOODS`, and deepsensor's `ConvNP` otherwise. The exception
+to bypassing the wrapper is checkpoints:
+always save/load weights with `DeepSensorModel.save_model`/`load_model`, never
+`torch.save(model.model.state_dict())`. `models/film.py`'s FiLM adapters (used by `transfer.py`'s
+`method: film`) add parameters to the UNet, and `save_model` folds them into the convolutions they
+follow (`folded_state_dict`), so every checkpoint stays a plain `ConvNP` state dict that a model
+rebuilt from `model_config.json` (`inference.py`, `placement.py`, chained transfers) can load.
 
 ### Training (`training/trainer.py`, `utils/training.py`)
 
@@ -89,23 +108,100 @@ construction (`construct_circ_and_linear_time_ds`), and geospatial matching (`fi
 a `# source:` comment) are ported from
 [eschlager/MeltEmulation](https://github.com/eschlager/MeltEmulation).
 
+### W&B helpers (`utils/wandb_utils.py`)
+
+W&B code shared between training and the scripts that load a trained model:
+`wandb_enabled`/`init_wandb_run` (used by `scripts/interpolation.py` and `Trainer._init_wandb`)
+start a run from `config["logging"]["wandb"]`; `fetch_run_files` (local `wandb/run*<id>/files`
+cache, else download) and `load_wandb_model` are used by `inference.py`, `placement.py` and
+`placement_eval.py`. `load_wandb_model` rebuilds the model through `DeepSensorModel` from the whole
+saved `model_config.json` (after `models/model.py`'s `check_task_loader_compatible`), so settings
+DeepSensor would otherwise re-infer from the data (`internal_density`, encoder/decoder scales) keep
+their trained values. Don't go back to passing a hand-picked subset of keys.
+Evaluation runs go in their own W&B project, linked to the training run both ways:
+`init_eval_run` starts one grouped under the training run's id (training run path/URL in its
+config and notes), and `link_eval_run_to_source` writes `<job_type>/<eval run id>` → its URL into
+the training run's summary (best-effort: without write access to the training project it logs a
+warning instead of failing the evaluation). `inference.py` and `placement_eval.py` use
+both, behind `inference.log_wandb` / `placement_eval.log_wandb` (job types `inference` /
+`placement_eval`; by default in the `turing-giant` entity's `present-eval` / `placement-eval`
+projects respectively).
+`MODEL_CONFIG_FILE`/`DATA_PROCESSOR_CONFIG_FILE`/`RUN_CONFIG_FILE` name the files `Trainer` writes to each run and
+the loaders read back — use these constants rather than the literal filenames. Training-loop-specific
+W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in `Trainer`.
+
 ### Scripts (`scripts/`) — the runnable entry points
 
 - **`interpolation.py`**: trains a spatial-interpolation model end-to-end (build data
   loader → sample train/val dates → build task streams → build model → `Trainer.train()`).
-- **`inference.py`**: loads a trained model from a W&B run (`download_wandb_file` /
-  `load_wandb_model`) and runs/export predictions (`export_zarr`).
+- **`inference.py`**: loads a trained model from a W&B run (`fetch_run_files` /
+  `load_wandb_model` from `utils/wandb_utils.py`) and runs/export predictions (`export_zarr`),
+  computing RMSE/MAE/mean std against the gridded truth (`utils/metrics.py`'s
+  `compute_grid_metrics`, same definitions as `placement_eval.py`) and, if
+  `inference.log_wandb`, logging them (plus plots) to a linked W&B evaluation run in
+  `inference.wandb_project`. With `inference.plot` on a HIRHAM5 source it also builds
+  the melt figures (`melt_evaluation_figures`: per-cell RMSE/MAE/std maps,
+  true/predicted/residual/std maps for each of `inference.map_dates` — snapped to the
+  nearest predicted calendar day by `snap_map_dates` — and for the whole period, a
+  hexbin parity plot and, for the zero-inflated Gamma likelihoods, a Q-Q plot of
+  `predictive_draws` against the truth) plus true/predicted melt totals in Gt; `to_geographic_grid` first
+  renames the loader's `lon`/`lat` dims back to `x`/`y` and attaches real 2D lon/lat
+  (from `coords_only.zarr` for `hirham5zarr`, from EPSG:3413 for `hirham5`).
 - **`placement.py`**: loads a trained model from a W&B run, then runs DeepSensor's
   `GreedyAlgorithm` with a chosen acquisition function (`ContextDist`, `Stddev`,
   `MeanMarginalEntropy`, `OracleRMSE`, ...) to propose new sensor locations, saving results and a
   summary plot per acquisition function.
+- **`placement_eval.py`**: loads a trained model from a W&B run plus a `placement.py` output CSV
+  (`newplace_file`), then adds the proposed placements one at a time to the existing stations as
+  context, predicting over the full grid at each step and recording RMSE/MAE/mean std
+  (`compute_grid_metrics`)/NLL, saving the predictions (NetCDF), metric curves (CSV) and a plot of
+  them and, if `placement_eval.log_wandb`, logging the curves (against `n_added`, with the
+  existing-network values under `baseline/`) to a linked W&B evaluation run, plus
+  `placement.py`'s map for that run (`placement_map_file`) and the run's `acq_fn`/`seed`/
+  `method_type`/`oracle`/`n_new`/`search_resolution`/`weights` (`placement_run_fields`,
+  parsed from the `newplace_file` name) as config fields for grouping runs in W&B.
+  `placement.py`'s output names are built (`placement_run_suffix`) and parsed
+  (`placement_run_fields`, `placement_run_parameters`, `placement_map_file`) only in
+  `utils/placement_files.py`, which the placement scripts share — change the format there.
+- **`placement_compare.py`**: loads no model; reads every `placement_eval.py` metrics CSV for
+  one training run and date sampling and plots RMSE/MAE/NLL against placement iteration, one
+  line per acquisition function (styles in `METHOD_STYLES`, matching the demo's figure;
+  multi-seed methods such as Random as a mean with a min–max band). The curves must share their
+  run parameters (`n_new`, `search_resolution`, `weights`) unless filtered to one value or
+  listed in `split_by` (see `placement_compare.yaml`). Saves the figure and curves to the
+  metrics folder and, if `log_wandb`, logs them plus a `placement.py` map per method (and
+  split value) to a linked W&B run (job type `placement_compare`).
+- **`placement_pareto.py`**: loads no model (`hirham5zarr` only); takes one `placement.py`
+  acquisition-function file (`acq_file`) and a cost (`distance2stations`, `distance2border`,
+  `elevation` or `albedo`), finds the Pareto-optimal cells trading the two off (`paretoset`),
+  and saves the objective maps, Pareto mask/rank and the optimal sites' lon/lat under
+  `placement/pareto/`, plus a combined scatter + rank-map figure. If
+  `placement_pareto.log_wandb`, it logs that figure, the sites table (`pareto_sites_table`)
+  and `n_pareto`/`n_ranks` to a linked W&B run (job type `placement_pareto`, with `acq_fn`/
+  `cost` as config fields). Its sites aren't in `placement_eval.py`'s `newplace_file` format.
+- **`transfer.py`**: transfer learning — fetches a pretrained run from W&B (`transfer.run_ref`,
+  via `fetch_run_files`; its own run is started with `init_wandb_run`),
+  rebuilds its exact architecture by passing its saved `model_config.json` (every
+  `construct_neural_process` argument, incl. `internal_density`) back to `ConvNP` (replacing the
+  experiment's `model` section), normalises the selected experiment's dataset with the pretrained
+  `DataProcessor`, checks the context/target structure (`check_task_loader_compatible`) and
+  time offsets (`check_context_delta_t`) match, and logs/warns
+  about how its variables pair by position with the pretrained run's `run_config.yaml`
+  (`check_variable_order`; names may differ across sources, so only apparent reordering warns),
+  sets what to train per `transfer.method` (`prepare_for_fine_tuning`: `full` = every parameter
+  except optional name-prefix `freeze`s; `film` = freeze everything and train only FiLM layers
+  added to the UNet, see `models/film.py`), logs a zero-shot baseline (and, via
+  `Trainer.set_baseline`, saves the pretrained weights as the epoch-0 best checkpoint, so
+  fine-tuning has to beat them), and fine-tunes with `Trainer`. It reuses `interpolation.py`'s `prepare_training_data` (dates → data → stations →
+  task streams) rather than copying it, so fixes there apply to both.
 
-All three scripts follow the same shape: parse config/CLI args → build the source-specific data
+These scripts all follow the same shape: parse config/CLI args → build the source-specific data
 loader → sample dates (`"seasonal"`, a Gaussian-weighted-by-day-of-year subsample, or
-`"regular"`, a fixed-stride `pd.date_range`) → build station locations (snapping to nearest grid
-cell via `find_xy_for_points`, filtered by land-sea mask for `hirham5zarr` or by domain bounding
-box otherwise) → hand off to model/training/placement logic. When editing one of these code paths,
-check whether the same fix is needed in the other two scripts.
+`"regular"`, a fixed-stride `pd.date_range`; `inference.py` only supports the latter) → build
+station locations (snapping to nearest grid cell via `find_xy_for_points`, filtered by land-sea
+mask for `hirham5zarr` or by domain bounding box otherwise) → hand off to
+model/training/placement logic. When editing one of these code paths, check whether the same fix
+is needed in the other scripts.
 
 `scripts/preprocessing/hirham5_create_basefile.py` is a standalone preprocessing script (not part
 of the train/infer/place pipeline above) that builds the HIRHAM5 base NetCDF file.
@@ -164,15 +260,26 @@ loads the same script to show the first figure, without the picker.
 ### Plotting & metrics (`utils/plots.py`, `utils/metrics.py`)
 
 `utils/plots.py` holds all matplotlib/cartopy figure-building code (prediction maps, PIT
-histograms, new-placement maps in both lon/lat and native x/y grids). `utils/metrics.py` has
-`compute_pit_bernoulli_gamma`, the PIT calculation for the zero-inflated Bernoulli-Gamma
-predictive distribution used to evaluate precipitation-like targets.
+histograms, new-placement maps in both lon/lat and native x/y grids). Its Greenland map
+figures — `grid_metric_maps_plot` (per-cell RMSE/MAE/average std), `comparison_map_plot`
+(true/predicted/residual/std) and `hexbin_parity_plot` — follow MeltEmulation's
+`eval_model.py` (colour limits from the data's range unless fixed, black high-count hexbins)
+and draw each panel with `plot_greenland_only`, which needs 2D geographic `lon`/`lat`
+coordinates; `qq_plot` compares two distributions' quantiles (denser in the upper tail).
+`utils/metrics.py` has `compute_pit_bernoulli_gamma`, the PIT calculation for
+the zero-inflated Bernoulli-Gamma predictive distribution used to evaluate
+precipitation-like targets (`compute_pit_zigamma_mixture` for the mixture version, and
+`sample_zigamma_mixture` to draw from either), `compute_grid_metrics`/`compute_grid_metric_maps` (summary and
+per-cell skill against the gridded truth), and `grid_cell_areas`/`total_mass_gt`/
+`melt_extent_km2` (cell areas from 2D lon/lat, melt in Gt and melt extent in km², assuming
+melt in mm w.e. per day).
 
 ### Configuration
 
 Every script is a Hydra entry point composing its config from `src/ds_greenland/configs/`:
-`base.yaml`/`inference.yaml`/`placement.yaml` are the per-script entry configs (each defaulting
-to one `experiment`). `configs/experiment/{carra2,hirham5}{,_debug}.yaml` each hold their own
+`base.yaml`/`inference.yaml`/`placement.yaml`/`placement_eval.yaml`/`placement_compare.yaml`/`transfer.yaml`
+are the per-script entry configs (each defaulting to one `experiment`).
+`configs/experiment/{carra2,hirham5}{,_debug}.yaml` each hold their own
 `data`/`dataloader` section plus the `model`/`training`/`logging`/`visualization` values that
 differ for that source; scalars identical across every source (optimizer/scheduler settings,
 most of `logging`/`visualization`, ...) live once in `configs/experiment/common.yaml`, which
@@ -185,9 +292,9 @@ fields that differ (paths, date ranges, epoch counts, ...). Because `hirham5zarr
 from `hirham5zarr` rather than from `hirham5_debug`, its debug-scale overrides (dates,
 `model`/`training` sizing, W&B log frequency) are a near-verbatim copy of `hirham5_debug.yaml`'s
 rather than inherited from it — keep the two in sync by hand if debug scale changes.
-`inference.yaml`/`placement.yaml` additionally carry an
-`inference:`/`placement:` section for that script's run-specific parameters (`run_ref`, `acq_fn`,
-`n_new`, ...). Config sections map directly onto the pipeline stages above: `data` (source +
+`inference.yaml`/`placement.yaml`/`placement_eval.yaml`/`transfer.yaml` additionally carry an
+`inference:`/`placement:`/`placement_eval:`/`transfer:` section for that script's run-specific
+parameters (`run_ref`, `acq_fn`, `n_new`, `newplace_file`, `freeze`, ...). Config sections map directly onto the pipeline stages above: `data` (source +
 paths/dates), `dataloader` (sampling strategy/frequency), `model` (ConvNP architecture), `training`
 (optimizer/scheduler/checkpointing), `logging` (W&B), `visualization`.
 
@@ -200,7 +307,7 @@ keep their own local `data/...` paths. A new top-level config needs the same `pa
 and a new data path should be written relative to `${paths.root}`.
 
 Python logging for every entry point is configured by Hydra, not in the scripts: each top-level
-config (`base`/`inference`/`placement`/`placement_eval`) selects `override hydra/job_logging:
+config (`base`/`inference`/`placement`/`placement_eval`/`transfer`) selects `override hydra/job_logging:
 ds_greenland` (`configs/hydra/job_logging/ds_greenland.yaml`), which logs to the console and to
 `<hydra output dir>/<script>.log` at the level in `logging.log_level`. Scripts just call
 `logging.getLogger(__name__)` — don't add `logging.basicConfig` (it's a no-op once Hydra has

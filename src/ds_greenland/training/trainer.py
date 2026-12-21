@@ -22,7 +22,6 @@ import deepsensor.plot as dsplt
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import torch
 import torch.optim as optim
 import wandb
 import xarray as xr
@@ -37,13 +36,18 @@ from wandb.sdk.wandb_run import Run
 import ds_greenland.utils.plots as myplt
 import ds_greenland.utils.training as tu
 from ds_greenland.models.model import DeepSensorModel
-from ds_greenland.utils.config import to_plain
 from ds_greenland.utils.data import NumpyFloatValuesEncoder
 from ds_greenland.utils.model import (
     add_uncertainty_decomposition,
     compute_pred_ds,
-    get_available_device,
     get_pred_DAs_taskstream,
+)
+from ds_greenland.utils.wandb_utils import (
+    DATA_PROCESSOR_CONFIG_FILE,
+    MODEL_CONFIG_FILE,
+    RUN_CONFIG_FILE,
+    init_wandb_run,
+    wandb_enabled,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,11 +74,13 @@ class Trainer:
         Per-epoch training history with keys ``"train_loss"``,
         ``"val_loss"``, and ``"epoch"``.
     best_val_loss : float
-        Lowest validation loss observed so far (``inf`` until training runs).
+        Lowest validation loss observed so far (``inf`` until training runs,
+        unless a baseline is given with `set_baseline`).
     epochs_without_improvement : int
         Number of consecutive epochs since ``best_val_loss`` last improved.
     best_stnval_loss : float
-        Lowest station-validation loss observed so far (``inf`` initially).
+        Lowest station-validation loss observed so far (``inf`` initially,
+        unless a baseline is given with `set_baseline`).
     use_wandb : bool
         Whether W&B logging is enabled, from
         ``config["logging"]["wandb"]["enabled"]``.
@@ -162,7 +168,7 @@ class Trainer:
         self.best_stnval_loss = np.inf
 
         # Initialize wandb if enabled
-        self.use_wandb = config["logging"].get("wandb", {}).get("enabled", False)
+        self.use_wandb = wandb_enabled(config)
         self.wandb_run = wandb_run  # may be pre-initialized from the training script
 
         # Plotting settings
@@ -251,7 +257,7 @@ class Trainer:
             "wandb_run must already be initialized by the caller"
         )
         logger.info("Saving run config")
-        config_fpath = os.path.join(self.local_save_dir, "run_config.yaml")
+        config_fpath = os.path.join(self.local_save_dir, RUN_CONFIG_FILE)
         OmegaConf.save(self.config, config_fpath, resolve=True)
         wandb.save(config_fpath, base_path=self.wandb_run.dir)
 
@@ -261,8 +267,10 @@ class Trainer:
         Reinitializes the W&B run identified by
         ``config["training"]["wandb_run_id"]`` in resume mode, recreates
         the local save directory, and loads the model weights saved as
-        ``"files/last-weights.pt"`` in that run into
-        ``self.model.model.model``.
+        ``"files/last-weights.pt"`` in that run with
+        `DeepSensorModel.load_model` (for a model with FiLM layers, this
+        folds the FiLM layers learnt so far into the convolutions and
+        restarts them from the identity; the model's output is unchanged).
 
         Notes
         -----
@@ -297,21 +305,22 @@ class Trainer:
         logger.info("Loading model weights of epoch %03d...", self.latest_model_epoch)
         weights_file = wandb.restore("files/last-weights.pt")
         assert weights_file is not None, "wandb.restore did not find the weights file"
-        assert self.model.model is not None, "model.model must be built before training"
-        self.model.model.model.load_state_dict(
-            torch.load(weights_file.name, map_location=get_available_device())
-        )
+        # Through the wrapper, which also handles models with FiLM layers.
+        self.model.load_model(weights_file.name)
 
         logger.info("Restore W&B run: %s", self.wandb_run.name)
         logger.info("W&B URL: %s", self.wandb_run.url)
 
     def _setup_existing_wandb_run(self) -> None:
-        """Configure a W&B run that was already initialized before construction.
+        """Configure an already-initialized W&B run for training.
 
-        Updates the pre-existing run's config with the model's parameter
-        count, optionally attaches `wandb.watch` to the model, creates
-        the local save directory, and saves the data-processor and model
-        configuration as JSON files locally and to W&B.
+        Used both for a run passed in at construction and for one just
+        started by :meth:`_init_wandb`. Updates the run's config with the
+        model's parameter count, optionally attaches `wandb.watch` to the
+        model, creates the local save directory, and saves the run,
+        data-processor and model configuration files locally and to W&B
+        (the latter two are what `~ds_greenland.utils.wandb_utils.fetch_run_files`
+        later downloads to rebuild the model).
 
         Notes
         -----
@@ -344,18 +353,18 @@ class Trainer:
 
         logger.info("Saving data processor config")
         with open(
-            os.path.join(self.local_save_dir, "data_processor_config.json"), "w"
+            os.path.join(self.local_save_dir, DATA_PROCESSOR_CONFIG_FILE), "w"
         ) as f:
             json.dump(
                 self.model.model.data_processor.config, f, indent=4, sort_keys=False
             )
         wandb.save(
-            os.path.join(self.local_save_dir, "data_processor_config.json"),
+            os.path.join(self.local_save_dir, DATA_PROCESSOR_CONFIG_FILE),
             base_path=self.wandb_run.dir,
         )
 
         logger.info("Saving model config")
-        config_fpath = os.path.join(self.local_save_dir, "model_config.json")
+        config_fpath = os.path.join(self.local_save_dir, MODEL_CONFIG_FILE)
         with open(config_fpath, "w") as f:
             json.dump(
                 self.model.model.config,
@@ -364,19 +373,15 @@ class Trainer:
                 indent=4,
                 sort_keys=False,
             )
-        wandb.save(
-            os.path.join(self.local_save_dir, "model_config.json"),
-            base_path=self.wandb_run.dir,
-        )
+        wandb.save(config_fpath, base_path=self.wandb_run.dir)
 
     def _init_wandb(self) -> None:
         """Start a new W&B run and log initial configuration artifacts.
 
-        Creates a new run via `wandb.init` using the
-        ``config["logging"]["wandb"]`` settings, optionally attaches
-        `wandb.watch` to the model, creates the local save directory, and
-        saves the data-processor configuration as a JSON file locally and
-        to W&B.
+        Creates a new run via `~ds_greenland.utils.wandb_utils.init_wandb_run`
+        using the ``config["logging"]["wandb"]`` settings, then sets it up
+        exactly as a pre-initialized run (see
+        :meth:`_setup_existing_wandb_run`).
 
         Notes
         -----
@@ -384,51 +389,77 @@ class Trainer:
         effect.
 
         """
-        assert self.model.model is not None, "model.model must be built before training"
-        wandb_config = self.config["logging"]["wandb"]
+        self.wandb_run = init_wandb_run(self.config)
+        self._setup_existing_wandb_run()
 
-        # Initialize wandb run
-        self.wandb_run = wandb.init(
-            project=wandb_config.get("project", "deepsensor-spatial-interpolation"),
-            entity=wandb_config.get("entity"),
-            name=wandb_config.get("name"),
-            tags=wandb_config.get("tags", []),
-            notes=wandb_config.get("notes", ""),
-            config={
-                "model": to_plain(self.config["model"]),
-                "training": to_plain(self.train_config),
-                "data": to_plain(self.config["data"]),
-                "model_parameters": self.model.count_parameters(),
-            },
-        )
+    def _ensure_local_save_dir(self) -> None:
+        """Create the checkpoint directory if W&B setup didn't set one.
 
-        # Watch model if enabled
-        if wandb_config.get("watch_model", True):
-            wandb.watch(
-                self.model.model.model,
-                log="all",
-                log_freq=wandb_config.get("watch_freq", 100),
-            )
+        Without W&B, checkpoints go to ``outputs/training``.
 
-        self.local_save_dir = os.path.join(self.wandb_run.dir, "files")
-        os.makedirs(self.local_save_dir, exist_ok=True)
-        self._save_run_config()
+        """
+        if not hasattr(self, "local_save_dir"):
+            self.local_save_dir = os.path.join("outputs", "training")
+            os.makedirs(self.local_save_dir, exist_ok=True)
 
-        logger.info("Initialized W&B run: %s", self.wandb_run.name)
-        logger.info("W&B URL: %s", self.wandb_run.url)
+    def _save_best_weights(self, metric: str, loss: float, epoch: int) -> None:
+        """Save the current weights as the best checkpoint for a validation metric.
 
-        # Save norm params
-        logger.info("Saving data processor config")
-        with open(
-            os.path.join(self.local_save_dir, "data_processor_config.json"), "w"
-        ) as f:
-            json.dump(
-                self.model.model.data_processor.config, f, indent=4, sort_keys=False
-            )
-        wandb.save(
-            os.path.join(self.local_save_dir, "data_processor_config.json"),
-            base_path=self.wandb_run.dir,
-        )
+        Writes ``best-weights.pt`` (``"val"``) or ``best-weights-<metric>.pt``
+        to ``self.local_save_dir`` and, with W&B, records ``best_<metric>_loss``
+        and ``best_<metric>_loss_epoch`` in the run summary and uploads the file.
+
+        Parameters
+        ----------
+        metric : str
+            ``"val"`` (gridded validation) or ``"stnval"`` (station validation).
+        loss : float
+            The new best loss.
+        epoch : int
+            Epoch the weights are from (``0`` for the weights training started
+            from, see `set_baseline`).
+
+        """
+        filename = "best-weights.pt" if metric == "val" else f"best-weights-{metric}.pt"
+        weights_path = os.path.join(self.local_save_dir, filename)
+        self.model.save_model(weights_path)
+        if self.use_wandb:
+            assert wandb.run is not None
+            assert self.wandb_run is not None
+            wandb.run.summary[f"best_{metric}_loss"] = loss
+            wandb.run.summary[f"best_{metric}_loss_epoch"] = epoch
+            wandb.save(weights_path, base_path=self.wandb_run.dir)
+
+    def set_baseline(self, val_loss: float, stnval_loss: float | None = None) -> None:
+        """Count the model's current weights as epoch 0 of training.
+
+        Starts best-loss tracking from the given losses rather than ``inf`` and
+        saves the current weights as the best checkpoint(s), so a training
+        epoch only replaces them (and resets the early-stopping count) if it
+        beats them. Used when fine-tuning a pretrained model (``transfer.py``),
+        so the run's best checkpoint is never worse than the model it started
+        from. Call it before `train`, and not when resuming (`_restore_wandb`
+        restores the best losses from the run instead).
+
+        Parameters
+        ----------
+        val_loss : float
+            Validation loss of the current weights, computed as `train`
+            computes it.
+        stnval_loss : float | None, optional
+            Station-validation loss of the current weights. If ``None``,
+            station-validation tracking still starts from ``inf``. Default is
+            ``None``.
+
+        """
+        self._ensure_local_save_dir()
+        self.best_val_loss = val_loss
+        self.epochs_without_improvement = 0
+        if self.train_config.get("save_best_only", True):
+            self._save_best_weights("val", val_loss, 0)
+        if stnval_loss is not None:
+            self.best_stnval_loss = stnval_loss
+            self._save_best_weights("stnval", stnval_loss, 0)
 
     def train(
         self,
@@ -502,9 +533,7 @@ class Trainer:
         """
         num_epochs = self.train_config["num_epochs"]
 
-        if not hasattr(self, "local_save_dir"):
-            self.local_save_dir = os.path.join("outputs", "training")
-            os.makedirs(self.local_save_dir, exist_ok=True)
+        self._ensure_local_save_dir()
 
         assert self.model.model is not None, "model.model must be built before training"
         model = self.model.model
@@ -593,14 +622,7 @@ class Trainer:
                 self.epochs_without_improvement = 0
 
                 if self.train_config.get("save_best_only", True):
-                    weights_path = os.path.join(self.local_save_dir, "best-weights.pt")
-                    self.model.save_model(weights_path)
-                    if self.use_wandb:
-                        assert wandb.run is not None
-                        assert self.wandb_run is not None
-                        wandb.run.summary["best_val_loss"] = self.best_val_loss
-                        wandb.run.summary["best_val_loss_epoch"] = ep + 1
-                        wandb.save(weights_path, base_path=self.wandb_run.dir)
+                    self._save_best_weights("val", self.best_val_loss, ep + 1)
             else:
                 self.epochs_without_improvement += 1
 
@@ -614,9 +636,8 @@ class Trainer:
 
             # Periodic checkpointing
             if (ep + 1) % self.train_config.get("save_checkpoint_every", 10) == 0:
-                torch.save(
-                    model.model.state_dict(),
-                    os.path.join(self.local_save_dir, f"weights-ep{ep:02}.pt"),
+                self.model.save_model(
+                    os.path.join(self.local_save_dir, f"weights-ep{ep:02}.pt")
                 )
                 if self.use_wandb:
                     assert self.wandb_run is not None
@@ -666,16 +687,7 @@ class Trainer:
                 # Save best val loss weights
                 if epoch_loss_stnval < self.best_stnval_loss:
                     self.best_stnval_loss = epoch_loss_stnval
-                    weights_path = os.path.join(
-                        self.local_save_dir, "best-weights-stnval.pt"
-                    )
-                    torch.save(model.model.state_dict(), weights_path)
-                    if self.use_wandb:
-                        assert wandb.run is not None
-                        assert self.wandb_run is not None
-                        wandb.run.summary["best_stnval_loss"] = self.best_stnval_loss
-                        wandb.run.summary["best_stnval_loss_epoch"] = ep + 1
-                        wandb.save(weights_path, base_path=self.wandb_run.dir)
+                    self._save_best_weights("stnval", self.best_stnval_loss, ep + 1)
                 # Track val metrics
                 logger.info("Starting stnval set prediction")
                 stnval_pred, stnval_err_ds = compute_pred_ds(
@@ -753,9 +765,8 @@ class Trainer:
                         )
 
                 # Save last checkpoint weights
-                torch.save(
-                    model.model.state_dict(),
-                    os.path.join(self.local_save_dir, "last-weights.pt"),
+                self.model.save_model(
+                    os.path.join(self.local_save_dir, "last-weights.pt")
                 )
                 wandb.save(
                     os.path.join(self.local_save_dir, "last-weights.pt"),
@@ -763,10 +774,7 @@ class Trainer:
                 )
 
         # Save final model weights
-        torch.save(
-            model.model.state_dict(),
-            os.path.join(self.local_save_dir, "final-weights.pt"),
-        )
+        self.model.save_model(os.path.join(self.local_save_dir, "final-weights.pt"))
 
         if self.use_wandb:
             assert self.wandb_run is not None
