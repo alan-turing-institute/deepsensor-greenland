@@ -150,7 +150,15 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
 - **`placement.py`**: loads a trained model from a W&B run, then runs DeepSensor's
   `GreedyAlgorithm` with a chosen acquisition function (`ContextDist`, `Stddev`,
   `MeanMarginalEntropy`, `OracleRMSE`, ...) to propose new sensor locations, saving results and a
-  summary plot per acquisition function.
+  summary plot per acquisition function. It runs the search as `utils/greedy.py`'s
+  `ResumableGreedyAlgorithm`, which (with `placement.checkpoint`, on by default) saves every
+  greedy iteration of a sequential acquisition function to `<acq_fn>/checkpoints/<name>/`
+  (`placement_checkpoint_dir`: the run suffix without `n_new`) and, on a rerun, replays the
+  saved iterations instead of searching them again — so an interrupted search resumes, and a
+  larger `n_new` extends an earlier one. It only overrides `_single_greedy_iteration`, so
+  infill values still come from the original tasks and a resumed search matches an
+  uninterrupted one. A checkpoint from a different search (model run, dates, grid, ...) raises
+  rather than being reused.
 - **`placement_eval.py`**: loads a trained model from a W&B run plus a `placement.py` output CSV
   (`newplace_file`), then adds the proposed placements one at a time to the existing stations as
   context, predicting over the full grid at each step and recording RMSE/MAE/mean std

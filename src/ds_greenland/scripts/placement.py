@@ -13,7 +13,6 @@ import numpy as np
 import pandas as pd
 import torch
 import xarray as xr
-from deepsensor.active_learning.algorithms import GreedyAlgorithm
 from deepsensor.data.processor import DataProcessor
 from deepsensor.train.train import set_gpu_default_device
 from omegaconf import DictConfig, OmegaConf
@@ -38,7 +37,11 @@ from ds_greenland.utils.data import (
     context_sampling_with_delta,
     sample_dates_by_year_chunks,
 )
-from ds_greenland.utils.placement_files import placement_run_suffix
+from ds_greenland.utils.greedy import ResumableGreedyAlgorithm
+from ds_greenland.utils.placement_files import (
+    placement_checkpoint_dir,
+    placement_run_suffix,
+)
 from ds_greenland.utils.wandb_utils import (
     DATA_PROCESSOR_CONFIG_FILE,
     MODEL_CONFIG_FILE,
@@ -56,8 +59,9 @@ def main(config: DictConfig) -> None:
     Loads a trained ConvNP model together with its data processor and task
     loader from a Weights & Biases run, builds the target prediction grid
     and search-space mask, samples evaluation dates, and runs deepsensor's
-    `GreedyAlgorithm` with the requested acquisition function to propose
-    `n_new` new station locations. Results (the acquisition function values
+    `GreedyAlgorithm` (as `ResumableGreedyAlgorithm`, which checkpoints every
+    iteration) with the requested acquisition function to propose `n_new` new
+    station locations. Results (the acquisition function values
     and proposed placements) are saved to disk and a summary figure is
     produced, unless a previous run's output already exists on disk, in
     which case that output is loaded and only re-plotted.
@@ -96,6 +100,11 @@ def main(config: DictConfig) -> None:
         min_land : float
             Minimum land fraction for a grid cell to be included in the
             target/search masks.
+        checkpoint : bool
+            Save each greedy iteration of a sequential acquisition function
+            under ``<acq_fn>/checkpoints/`` and resume from them on a rerun
+            (also to extend a search with a larger ``n_new``); see
+            `ds_greenland.utils.greedy.ResumableGreedyAlgorithm`.
 
     Returns
     -------
@@ -434,17 +443,16 @@ def main(config: DictConfig) -> None:
     # use GreedyAlgorithm's default `diff=False`, scoring the resulting task directly.
     greedy_call_args = {"diff": True} if acq_fn.endswith("Reduction") else {}
 
-    # Greedy algorithm
-    greedy_alg = GreedyAlgorithm(
-        model=model,
-        X_t=target_grid,
-        X_s=search_mask.astype(bool),
-        X_s_mask=search_mask.astype(bool),
-        X_t_mask=target_mask.astype(bool),
-        N_new_context=n_new,
-        progress_bar=True,
-        **greedy_gt_args,
-    )
+    # Settings a saved greedy iteration must have been run with to be reused
+    # (the dates and search grid are checked by ResumableGreedyAlgorithm itself).
+    checkpoint_meta = {
+        "run_ref": run_ref,
+        "source": source,
+        "pred_resolution": pred_resolution,
+        "min_land": min_land,
+        "search_mask_file": search_mask_file,
+        "diff": bool(greedy_call_args.get("diff", False)),
+    }
 
     for run_seed, acq_fn_run in zip(seeds, acq_fn_type, strict=True):
         run_suffix = placement_run_suffix(
@@ -459,8 +467,35 @@ def main(config: DictConfig) -> None:
         acq_fn_path = os.path.join(savedir, f"AcqFn_{run_suffix}.nc")
         new_place_path = os.path.join(savedir, f"NewPlace_{run_suffix}.csv")
 
+        checkpoint_dir = (
+            placement_checkpoint_dir(
+                savedir,
+                acq_fn,
+                run_seed,
+                temporal_sampling_method,
+                temporal_sampling_every,
+                search_resolution,
+                weights_fn,
+            )
+            if placement_config.get("checkpoint", True)
+            else None
+        )
+        # Greedy algorithm (one per run: it keeps each run's search state)
+        greedy_alg = ResumableGreedyAlgorithm(
+            model=model,
+            X_t=target_grid,
+            X_s=search_mask.astype(bool),
+            X_s_mask=search_mask.astype(bool),
+            X_t_mask=target_mask.astype(bool),
+            N_new_context=n_new,
+            progress_bar=True,
+            checkpoint_dir=checkpoint_dir,
+            checkpoint_meta=checkpoint_meta,
+            **greedy_gt_args,
+        )
+
         if not os.path.exists(acq_fn_path):
-            # New placements
+            # New placements, resuming from any saved greedy iterations
             X_new_df, acq_fn_da = greedy_alg(acq_fn_run, tasks, **greedy_call_args)
 
             # Save

@@ -111,3 +111,15 @@ class TestPlacementMapFile:
         )
 
         assert path == f"outputs/abc/placement/figures/newplacements_{suffix}.jpg"
+
+
+class TestPlacementCheckpointDir:
+    def test_is_run_suffix_without_n_new(self):
+        args = ("OracleRMSE", 7, "regular", 2, 18, "best-weights-stnval")
+        path = pf.placement_checkpoint_dir("outputs/abc/placement/OracleRMSE", *args)
+
+        suffix = pf.placement_run_suffix(args[0], args[1], 5, *args[2:])
+        assert path == (
+            "outputs/abc/placement/OracleRMSE/checkpoints/"
+            + suffix.replace("_5-iter", "")
+        )
