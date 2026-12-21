@@ -141,6 +141,7 @@ module = [
   "lab.*",
   "cartopy.*",
   "paretoset.*",
+  "uncertainty_toolbox.*",
   "pandas.*",
   "geopandas.*",
   "shapely.*",

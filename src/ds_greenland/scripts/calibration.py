@@ -41,7 +41,6 @@ draws dates weighted towards the melt season, as for training, instead of
 taking every ``inference.every``-th date.
 """
 
-import glob
 import logging
 import os
 from collections.abc import Sequence
@@ -64,8 +63,13 @@ from scipy.special import gammaincc
 
 import ds_greenland.utils.data as du
 from ds_greenland.data import CARRA2DataLoader, HIRHAM5DataLoader, HIRHAM5ZarrDataLoader
-from ds_greenland.scripts.inference import download_wandb_file, load_wandb_model
 from ds_greenland.utils.data import context_sampling_with_delta
+from ds_greenland.utils.wandb_utils import (
+    DATA_PROCESSOR_CONFIG_FILE,
+    MODEL_CONFIG_FILE,
+    fetch_run_files,
+    load_wandb_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,33 +123,6 @@ PREDICTED_MELT_GROUPS = {
     "pred_uncertain": (0.05, 0.95),
     "pred_melt": (0.95, 1.0 + 1e-9),
 }
-
-
-def locate_run_files(run_ref: str, files: Sequence[str]) -> str:
-    """Return a local folder holding `files` for a W&B run, downloading if needed.
-
-    Parameters
-    ----------
-    run_ref : str
-        Fully qualified W&B run reference, e.g. ``"entity/project/run_id"``.
-    files : Sequence[str]
-        Filenames that must be present in the run's ``files/`` directory.
-
-    Returns
-    -------
-    str
-        Path to the local ``files/`` directory of the run.
-
-    """
-    run_id = run_ref.split("/")[-1]
-    cached = sorted(glob.glob(f"wandb/run*{run_id}/files"), reverse=True)
-    if cached and all(os.path.exists(os.path.join(cached[0], f)) for f in files):
-        return cached[0]
-    root_path = os.path.join("wandb", f"run-{run_id}")
-    os.makedirs(root_path, exist_ok=True)
-    for f in files:
-        download_wandb_file(run_ref, root_path, f)
-    return os.path.join(root_path, "files")
 
 
 def candidate_split_dates(
@@ -1368,10 +1345,9 @@ def main(config: DictConfig) -> None:
     all_dates = sorted({d for dates in split_dates.values() for d in dates})
 
     # Load model
-    files_path = locate_run_files(
-        run_ref, ["model_config.json", "data_processor_config.json", weights_fn]
+    files_path = fetch_run_files(
+        run_ref, [MODEL_CONFIG_FILE, DATA_PROCESSOR_CONFIG_FILE, weights_fn]
     )
-    logger.info("Loading run data from: %s", files_path)
     data_processor = DataProcessor(files_path)
     raw_ds, data_processor, task_loader = data_loader.get_dataproc_taskload(
         dates=all_dates, data_processor=data_processor
@@ -1380,7 +1356,7 @@ def main(config: DictConfig) -> None:
     model = load_wandb_model(
         data_processor,
         task_loader,
-        os.path.join(files_path, "model_config.json"),
+        os.path.join(files_path, MODEL_CONFIG_FILE),
         os.path.join(files_path, weights_fn),
     )
     likelihood = model.config["likelihood"]

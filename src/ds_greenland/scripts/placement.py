@@ -37,6 +37,7 @@ from ds_greenland.utils.acquisition import (
 from ds_greenland.utils.data import (
     context_sampling_with_delta,
     sample_dates_by_year_chunks,
+    seasonal_doy_weights,
 )
 from ds_greenland.utils.placement_files import placement_run_suffix
 from ds_greenland.utils.wandb_utils import (
