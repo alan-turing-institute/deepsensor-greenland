@@ -448,6 +448,115 @@ def find_xy_for_points(
     return gdf_points
 
 
+def station_grid_locations(
+    station_file: str,
+    lsm: xr.DataArray,
+    source: str,
+    data_path: str | None = None,
+    raw_ds: xr.Dataset | xr.DataArray | None = None,
+) -> pd.DataFrame:
+    """Station locations on the model grid, in the loader's ``lat``/``lon`` coordinates.
+
+    Reads every station's last valid position from `station_file` and keeps those
+    inside the model domain, as ``placement.py`` does when it builds the existing
+    network's context. For ``"hirham5zarr"`` stations are snapped to the nearest
+    grid cell (by the 2D lon/lat in ``coords_only.zarr`` under `data_path`) and kept
+    only where `lsm` is ``1``; the loader's ``lat``/``lon`` are then that cell's y/x
+    indices. For other sources (``"hirham5"``, ``"carra2"``), whose loader
+    ``lat``/``lon`` are EPSG:3413 metres, they are projected and kept inside
+    `raw_ds`'s bounding box.
+
+    Parameters
+    ----------
+    station_file : str
+        CSV with ``latitude_last_valid``/``longitude_last_valid`` columns.
+    lsm : xarray.DataArray
+        Land-sea mask on the loader's ``lat``/``lon`` grid (used for
+        ``"hirham5zarr"``).
+    source : str
+        Data source (``config["data"]["source"]``).
+    data_path : str or None, default=None
+        Directory containing ``coords_only.zarr``; required for ``"hirham5zarr"``.
+    raw_ds : xarray.Dataset or xarray.DataArray or None, default=None
+        Data on the loader's grid, whose ``lat``/``lon`` bounds define the
+        domain; required for other sources.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per kept station, with ``lat`` and ``lon`` columns in the
+        loader's coordinates (raw, ready for ``DataProcessor.map_coord_array``
+        after ``.to_numpy().T``).
+
+    Raises
+    ------
+    ValueError
+        If a required argument for `source` is missing, or no station is left.
+
+    """
+    import geopandas as gpd
+
+    stations = pd.read_csv(station_file)[
+        ["latitude_last_valid", "longitude_last_valid"]
+    ]
+    points = gpd.GeoDataFrame(
+        stations,
+        crs="epsg:4326",
+        geometry=gpd.points_from_xy(
+            stations["longitude_last_valid"], stations["latitude_last_valid"]
+        ),
+    )
+    if source == "hirham5zarr":
+        if data_path is None:
+            raise ValueError("hirham5zarr station locations need `data_path`.")
+        coords_ref = xr.open_zarr(
+            f"{data_path.rstrip('/')}/coords_only.zarr", chunks="auto"
+        )
+        # coords_only.zarr stores x/y as unlabelled dims: label them with the
+        # same 0-based indices the loader's grid uses.
+        coords_ref = coords_ref.assign_coords(
+            x=np.arange(coords_ref.sizes["x"]), y=np.arange(coords_ref.sizes["y"])
+        )
+        mask_reference = (
+            lsm.rename({"lon": "x", "lat": "y"})
+            .reindex({"x": coords_ref["x"], "y": coords_ref["y"]})
+            .assign_coords(lon=coords_ref["lon"], lat=coords_ref["lat"])
+        )
+        # Drop stations outside the model domain before snapping to a cell.
+        lon_min, lon_max = (
+            float(coords_ref["lon"].min()),
+            float(coords_ref["lon"].max()),
+        )
+        lat_min, lat_max = (
+            float(coords_ref["lat"].min()),
+            float(coords_ref["lat"].max()),
+        )
+        points = find_xy_for_points(
+            mask_reference, points.cx[lon_min:lon_max, lat_min:lat_max]
+        )
+        mask_val = mask_reference.sel(
+            x=xr.DataArray(points["x"].to_numpy(), dims="points"),
+            y=xr.DataArray(points["y"].to_numpy(), dims="points"),
+            method="nearest",
+        ).to_numpy()
+        kept = points[mask_val == 1]
+        locations = pd.DataFrame({"lat": kept["y"], "lon": kept["x"]})
+    else:
+        if raw_ds is None:
+            raise ValueError(f"{source} station locations need `raw_ds`.")
+        projected = points.to_crs("epsg:3413")
+        kept = projected.cx[
+            float(raw_ds["lon"].min()) : float(raw_ds["lon"].max()),
+            float(raw_ds["lat"].min()) : float(raw_ds["lat"].max()),
+        ]
+        locations = pd.DataFrame({"lat": kept.geometry.y, "lon": kept.geometry.x})
+    if locations.empty:
+        raise ValueError(
+            "No station locations remain inside the model domain/land mask."
+        )
+    return locations
+
+
 def normalize_lons(lon: ArrayLike) -> NDArray[np.floating]:
     """Convert longitudes from 0..360 to -180..180 if needed.
 

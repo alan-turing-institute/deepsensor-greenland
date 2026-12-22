@@ -104,7 +104,12 @@ def test_sample_marginal_ensemble_shape_and_zero_fraction():
     rng = np.random.default_rng(0)
     n = 2000
     samples = cal.sample_marginal_ensemble(
-        np.full(n, 0.3), np.full(n, 2.0), np.full(n, 1.5), 100, rng
+        np.full(n, 0.3),
+        np.ones((1, n)),
+        np.full((1, n), 2.0),
+        np.full((1, n), 1.5),
+        100,
+        rng,
     )
     assert samples.shape == (n, 100)
     assert (samples > 0).mean() == pytest.approx(0.3, abs=0.01)
@@ -122,8 +127,9 @@ def test_coverage_table_calibrated_when_truth_from_model():
             "melt_prob_any": 1.0,
             "melt_prob": 1.0,
             "melt_threshold_norm": 0.0,
-            "gamma_shape": shape,
-            "gamma_scale_norm": scale,
+            "gamma_weight_0": 1.0,
+            "gamma_shape_0": shape,
+            "gamma_scale_norm_0": scale,
             "y_true_norm": y,
             "observed_melt": 1.0,
         }
@@ -151,8 +157,9 @@ def test_randomized_coverage_calibrated_with_zero_inflation():
             "melt_prob_any": melt_prob,
             "melt_prob": melt_prob,
             "melt_threshold_norm": 0.0,
-            "gamma_shape": shape,
-            "gamma_scale_norm": scale,
+            "gamma_weight_0": 1.0,
+            "gamma_shape_0": shape,
+            "gamma_scale_norm_0": scale,
             "y_true_norm": y,
             "observed_melt": melt.astype(float),
         }
@@ -162,6 +169,20 @@ def test_randomized_coverage_calibrated_with_zero_inflation():
     assert table["observed_coverage"].min() > 0.8
     # ... while random tie-breaking recovers the nominal level.
     assert table["abs_error_randomized"].max() < 0.02
+
+
+def test_sample_marginal_ensemble_mixture():
+    rng = np.random.default_rng(0)
+    n = 4000
+    weights = np.stack([np.full(n, 0.25), np.full(n, 0.75)])
+    shapes = np.stack([np.full(n, 2.0), np.full(n, 50.0)])
+    scales = np.stack([np.full(n, 0.5), np.full(n, 0.2)])
+    samples = cal.sample_marginal_ensemble(
+        np.full(n, 1.0), weights, shapes, scales, 100, rng
+    )
+    # Component 0 has mean 1, component 1 mean 10 (tight): split at 5.
+    assert (samples < 5).mean() == pytest.approx(0.25, abs=0.01)
+    assert samples.mean() == pytest.approx(0.25 * 1 + 0.75 * 10, rel=0.01)
 
 
 def test_randomized_ensemble_pit_ties_uniform():
@@ -229,8 +250,8 @@ class TestMeltThreshold:
         melt = diag["observed_melt"] == 1
         expected = sp.stats.gamma.cdf(
             diag.loc[melt, "y_true_norm"],
-            a=diag.loc[melt, "gamma_shape"],
-            scale=diag.loc[melt, "gamma_scale_norm"],
+            a=diag.loc[melt, "gamma_shape_0"],
+            scale=diag.loc[melt, "gamma_scale_norm_0"],
         )
         np.testing.assert_allclose(diag.loc[melt, "gamma_pit"], expected, atol=1e-10)
         np.testing.assert_allclose(
@@ -280,8 +301,8 @@ class TestMeltThreshold:
         melt = diag["observed_melt"] == 1
         plain = sp.stats.gamma.cdf(
             diag.loc[melt, "y_true_norm"],
-            a=diag.loc[melt, "gamma_shape"],
-            scale=diag.loc[melt, "gamma_scale_norm"],
+            a=diag.loc[melt, "gamma_shape_0"],
+            scale=diag.loc[melt, "gamma_scale_norm_0"],
         )
         assert np.mean(plain < 0.1) < 0.05
 
@@ -366,3 +387,183 @@ class TestCoverageByPredictedMelt:
         table = cal.coverage_table(diag, n_samples=20, seed=0)
         fig = cal.plot_coverage_by_predicted_melt(table)
         assert len(fig.axes[0].lines) == 2 + len(cal.PREDICTED_MELT_GROUPS)
+
+
+class TestPredictionParams:
+    def test_bernoulli_gamma(self):
+        assert cal.prediction_params("bernoulli-gamma") == [
+            "mean",
+            "std",
+            "mixture_probs",
+            "k",
+            "scale",
+        ]
+
+    def test_mdn_zigamma(self):
+        params = cal.prediction_params("mdn-zigamma", 2)
+        assert params[:3] == ["mean", "std", "mixture_probs"]
+        assert params[3:] == [
+            "slab_probs_0",
+            "slab_k_0",
+            "slab_scale_0",
+            "slab_probs_1",
+            "slab_k_1",
+            "slab_scale_1",
+        ]
+
+    def test_mdn_zigamma_needs_components(self):
+        with pytest.raises(ValueError, match="n_components"):
+            cal.prediction_params("mdn-zigamma")
+
+    def test_unsupported(self):
+        with pytest.raises(ValueError, match="likelihood"):
+            cal.prediction_params("het")
+
+
+def test_raw_gamma_columns():
+    assert cal.raw_gamma_columns(["k", "scale", "mean"]) == [(None, "k", "scale")]
+    columns = [f"slab_{p}_{i}" for i in range(3) for p in ("probs", "k", "scale")]
+    assert cal.raw_gamma_columns(columns) == [
+        (f"slab_probs_{i}", f"slab_k_{i}", f"slab_scale_{i}") for i in range(3)
+    ]
+    with pytest.raises(ValueError, match="Gamma parameters"):
+        cal.raw_gamma_columns(["mean", "std"])
+
+
+def mdn_model_frame(n: int, seed: int) -> pd.DataFrame:
+    """mdn-zigamma predictions (2 components) plus truth drawn from them."""
+    rng = np.random.default_rng(seed)
+    melt_prob = rng.uniform(0.05, 0.6, n)
+    w0 = rng.uniform(0.1, 0.9, n)
+    weights = np.stack([w0, 1 - w0])
+    shapes = np.stack([rng.uniform(0.5, 2, n), rng.uniform(5, 20, n)])
+    scales = np.stack([rng.uniform(0.1, 0.5, n), rng.uniform(0.2, 1.0, n)])
+    component = (rng.uniform(size=n) > w0).astype(int)
+    points = np.arange(n)
+    melt = rng.uniform(size=n) < melt_prob
+    y_norm = np.where(
+        melt, rng.gamma(shapes[component, points], scales[component, points]), 0.0
+    )
+    frame = pd.DataFrame(
+        {
+            "split": "test",
+            "y_true": y_norm * FakeDataProcessor.SCALE,
+            "mixture_probs_1": melt_prob,
+            "mean": 0.0,
+            "std": 1.0,
+        }
+    )
+    for i in range(2):
+        frame[f"slab_probs_{i}"] = weights[i]
+        frame[f"slab_k_{i}"] = shapes[i]
+        frame[f"slab_scale_{i}"] = scales[i]
+    return frame
+
+
+class TestMDNZIGamma:
+    def test_single_component_matches_bernoulli_gamma(self):
+        frame = model_frame(2000, 4)
+        mdn = frame.rename(columns={"k": "slab_k_0", "scale": "slab_scale_0"}).assign(
+            slab_probs_0=1.0
+        )
+        expected, diag = diagnose(frame, 1.0), diagnose(mdn, 1.0)
+        for col in [
+            "melt_prob",
+            "nll",
+            "pit",
+            "gamma_pit",
+            "gamma_shape",
+            "gamma_rate",
+            "gamma_mean",
+            "gamma_std",
+        ]:
+            np.testing.assert_allclose(diag[col], expected[col], rtol=1e-10)
+
+    def test_mixture_moments_and_nll(self):
+        frame = pd.DataFrame(
+            {
+                "y_true": [0.0, 10.0],
+                "mixture_probs_1": 0.8,
+                "slab_probs_0": 0.3,
+                "slab_k_0": 2.0,
+                "slab_scale_0": 1.0,
+                "slab_probs_1": 0.7,
+                "slab_k_1": 4.0,
+                "slab_scale_1": 0.5,
+                "mean": 0.0,
+                "std": 1.0,
+            }
+        )
+        diag = cal.enrich_prediction_columns(
+            frame, FakeDataProcessor("snmel"), "snmel", 0.0
+        )
+        mean = 0.3 * 2.0 + 0.7 * 2.0
+        var = 0.3 * (2.0 + 4.0) + 0.7 * (1.0 + 4.0) - mean**2
+        np.testing.assert_allclose(diag["gamma_mean_norm"], mean)
+        np.testing.assert_allclose(diag["gamma_std_norm"], np.sqrt(var))
+        np.testing.assert_allclose(diag["gamma_shape"], mean**2 / var)
+        pdf = 0.3 * sp.stats.gamma.pdf(2.0, a=2.0) + 0.7 * sp.stats.gamma.pdf(
+            2.0, a=4.0, scale=0.5
+        )
+        np.testing.assert_allclose(diag["nll"], [-np.log(0.2), -np.log(0.8 * pdf)])
+
+    @pytest.mark.parametrize("threshold", [0.0, 1.0])
+    def test_calibrated_model_scores_calibrated(self, threshold):
+        diag = diagnose(mdn_model_frame(40_000, 5), threshold)
+        assert diag["observed_melt"].mean() == pytest.approx(
+            diag["melt_prob"].mean(), abs=0.01
+        )
+        assert_uniform(diag["pit"].to_numpy())
+        assert_uniform(diag["gamma_pit"].to_numpy(), atol=0.015)
+        coverage = cal.coverage_table(diag, n_samples=100, seed=0)
+        assert coverage["abs_error_randomized"].max() < 0.02
+
+    def test_prediction_frame(self):
+        xr = pytest.importorskip("xarray")
+        coords = {"time": pd.to_datetime(["2014-07-01"]), "x": [0, 1, 2]}
+        dims = ("time", "x")
+        pred = xr.Dataset(
+            {
+                name: (dims, np.array([[0.5, np.nan, 0.5]]))
+                for name in [
+                    "mixture_probs_1",
+                    "std",
+                    "slab_probs_0",
+                    "slab_k_0",
+                    "slab_scale_0",
+                ]
+            },
+            coords=coords,
+        )
+        pred["slab_k_0"][0, 2] = np.nan
+        truth = xr.DataArray(np.ones((1, 3)), coords=coords, dims=dims)
+        frame = cal.prediction_frame(pred, truth)
+        assert list(frame["x"]) == [0]
+
+
+class TestBuildTasks:
+    class FakeTaskLoader:
+        """Record the context sampling instead of building tasks."""
+
+        def __call__(self, dates, context_sampling, target_sampling, **kwargs):
+            return {"dates": dates, "context_sampling": context_sampling}
+
+    def test_station_context(self):
+        locs = np.zeros((2, 3))
+        tasks = cal.build_tasks(
+            self.FakeTaskLoader(), ["d"], "station", [2, 1], None, None, 0, 0, locs
+        )
+        sampling = tasks["context_sampling"]
+        assert sampling[0] is locs
+        assert sampling[1] is locs
+        assert sampling[2:] == ["all", "all"]
+
+    def test_station_needs_locations(self):
+        with pytest.raises(ValueError, match="station_locs"):
+            cal.build_tasks(
+                self.FakeTaskLoader(), ["d"], "station", [1], None, None, 0, 0
+            )
+
+    def test_unknown_val_set(self):
+        with pytest.raises(NotImplementedError, match="station"):
+            cal.build_tasks(self.FakeTaskLoader(), ["d"], "grid", [1], None, None, 0, 0)

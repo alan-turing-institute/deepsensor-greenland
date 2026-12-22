@@ -16,6 +16,7 @@ from ds_greenland.utils.data import (
     sample_dates_by_year_chunks,
     sample_land_locations,
     sample_station_locations,
+    station_grid_locations,
     ten_year_store_name,
 )
 
@@ -256,3 +257,64 @@ class TestContextSamplingWithDelta:
     def test_raises_on_empty_delta_factor_context(self):
         with pytest.raises(ValueError, match="zip"):
             context_sampling_with_delta("X", [])
+
+
+class TestStationGridLocations:
+    @staticmethod
+    def write_inputs(tmp_path):
+        """Write a 4x4 coords_only.zarr (lon = 10 * x, lat = 10 * y) and a station CSV."""
+        x, y = np.meshgrid(np.arange(4), np.arange(4), indexing="xy")
+        xr.Dataset(
+            {"lon": (("y", "x"), x * 10.0), "lat": (("y", "x"), y * 10.0)}
+        ).to_zarr(tmp_path / "coords_only.zarr", zarr_format=2)
+        stations = tmp_path / "stations.csv"
+        pd.DataFrame(
+            {
+                # (x=1, y=2), (x=2, y=1) on land, (x=3, y=3) masked, last outside.
+                "longitude_last_valid": [11.0, 19.0, 30.0, 80.0],
+                "latitude_last_valid": [21.0, 9.0, 30.0, 10.0],
+            }
+        ).to_csv(stations, index=False)
+        # The loader's lsm covers only part of the grid (y/x 1-3), as on HIRHAM5.
+        lsm = xr.DataArray(
+            np.ones((3, 3)),
+            coords={"lat": [1, 2, 3], "lon": [1, 2, 3]},
+            dims=("lat", "lon"),
+        )
+        lsm.loc[{"lat": 3, "lon": 3}] = 0
+        return stations, lsm
+
+    def test_hirham5zarr_snaps_and_masks(self, tmp_path):
+        stations, lsm = self.write_inputs(tmp_path)
+        locs = station_grid_locations(
+            str(stations), lsm, "hirham5zarr", data_path=str(tmp_path)
+        )
+        assert list(locs.columns) == ["lat", "lon"]
+        np.testing.assert_array_equal(locs.to_numpy(), [[2, 1], [1, 2]])
+
+    def test_hirham5zarr_needs_data_path(self, tmp_path):
+        stations, lsm = self.write_inputs(tmp_path)
+        with pytest.raises(ValueError, match="data_path"):
+            station_grid_locations(str(stations), lsm, "hirham5zarr")
+
+    def test_projected_source_keeps_stations_in_domain(self, tmp_path):
+        stations = tmp_path / "stations.csv"
+        pd.DataFrame(
+            {"longitude_last_valid": [-45.0, 10.0], "latitude_last_valid": [70.0, 50.0]}
+        ).to_csv(stations, index=False)
+        # EPSG:3413 bounds roughly covering Greenland.
+        raw_ds = xr.Dataset(
+            coords={"lon": [-700_000.0, 900_000.0], "lat": [-3_400_000.0, -600_000.0]}
+        )
+        locs = station_grid_locations(
+            str(stations), xr.DataArray(), "hirham5", raw_ds=raw_ds
+        )
+        assert len(locs) == 1
+        assert -700_000 < locs["lon"].iloc[0] < 900_000
+
+    def test_no_station_left(self, tmp_path):
+        stations, lsm = self.write_inputs(tmp_path)
+        with pytest.raises(ValueError, match="No station"):
+            station_grid_locations(
+                str(stations), lsm * 0, "hirham5zarr", data_path=str(tmp_path)
+            )

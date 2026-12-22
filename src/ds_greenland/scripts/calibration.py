@@ -1,14 +1,17 @@
-"""Bernoulli-Gamma diagnostics for a trained ConvNP model used for inference.
+"""Zero-inflated Gamma diagnostics for a trained ConvNP model used for inference.
 
 Description: loads the model referenced by an inference config, predicts on a sample
 of dates from one or more date splits (e.g. ``train``/``val``/``test``) and compares
-the predictive distribution against the gridded truth. The Bernoulli part of the
-likelihood is read as melt occurrence (melt / no melt) and the Gamma part as melt
-amount.
+the predictive distribution against the gridded truth. Supports the
+``"bernoulli-gamma"`` likelihood and ``"mdn-zigamma"`` (a zero spike plus a
+``K``-component Gamma mixture, see `ds_greenland.models.mdn`); ``"bernoulli-gamma"``
+is handled as the ``K = 1`` case. The zero / non-zero part of the likelihood is
+read as melt occurrence (melt / no melt) and the Gamma (mixture) part as melt
+amount; "Gamma" below means that Gamma (mixture).
 
 With ``diagnostics.melt_threshold`` ``t > 0``, observations ``<= t`` count as no
 melt and every score is computed for the predictive distribution censored at
-``t``: all mass at or below ``t`` (the Bernoulli zero plus the Gamma's mass in
+``t``: all mass at or below ``t`` (the zero spike plus the Gamma's mass in
 ``(0, t]``) is one "no melt" outcome, melt probability is ``P(Y > t)``, and the
 melt-only Gamma is truncated to ``(t, inf)`` (see `enrich_prediction_columns`).
 ``t = 0`` reduces to the uncensored mixture.
@@ -21,7 +24,7 @@ Diagnostics written to ``<output_dir>/<run_id>/diagnostics/``:
 - melt-occurrence calibration (reliability) table and plot;
 - mean absolute calibration error (MACE, from ``uncertainty-toolbox``) per split,
   for the Gaussian approximation of the predictive distribution and for the
-  Bernoulli-Gamma mixture itself (see `mace_table`);
+  zero-inflated Gamma mixture itself (see `mace_table`);
 - ensemble coverage per split and coverage level, from samples of each point's
   marginal predictive distribution (see `coverage_table`), with its average
   calibration error and a reliability plot;
@@ -113,7 +116,7 @@ DIAGNOSTICS_DEFAULTS: dict[str, Any] = {
     "seed": 42,
 }
 
-PRED_PARAMS = ["mean", "std", "mixture_probs", "k", "scale"]
+SUPPORTED_LIKELIHOODS = ("bernoulli-gamma", "mdn-zigamma")
 OCCURRENCE_LABELS = {0: "no melt", 1: "melt"}
 # Groups of points by predicted melt probability (``melt_prob``) for coverage:
 # name -> [lower, upper) bounds. Conditioning on the prediction (unlike on the
@@ -123,6 +126,109 @@ PREDICTED_MELT_GROUPS = {
     "pred_uncertain": (0.05, 0.95),
     "pred_melt": (0.95, 1.0 + 1e-9),
 }
+
+
+def prediction_params(likelihood: str, n_components: int | None = None) -> list[str]:
+    """Prediction parameters to request from ``model.predict`` for `likelihood`.
+
+    Parameters
+    ----------
+    likelihood : str
+        One of `SUPPORTED_LIKELIHOODS`.
+    n_components : int or None, default=None
+        Number of Gamma components (``model.config["mixture_components"]``);
+        required for ``"mdn-zigamma"``.
+
+    Returns
+    -------
+    list[str]
+        A fresh list (deepsensor's ``Model.predict`` mutates it in place).
+
+    Raises
+    ------
+    ValueError
+        If `likelihood` is unsupported, or is ``"mdn-zigamma"`` without
+        `n_components`.
+
+    """
+    params = ["mean", "std", "mixture_probs"]
+    if likelihood == "bernoulli-gamma":
+        return [*params, "k", "scale"]
+    if likelihood == "mdn-zigamma":
+        if n_components is None:
+            raise ValueError("mdn-zigamma diagnostics need `n_components`.")
+        for i in range(n_components):
+            params += [f"slab_probs_{i}", f"slab_k_{i}", f"slab_scale_{i}"]
+        return params
+    raise ValueError(
+        f"Diagnostics need one of {SUPPORTED_LIKELIHOODS} likelihoods, "
+        f"got {likelihood!r}"
+    )
+
+
+def raw_gamma_columns(columns: Sequence[str]) -> list[tuple[str | None, str, str]]:
+    """Raw prediction columns of each Gamma component: ``(weight, shape, scale)``.
+
+    ``"mdn-zigamma"`` predictions carry ``slab_probs_<i>``/``slab_k_<i>``/
+    ``slab_scale_<i>`` per component; ``"bernoulli-gamma"`` ones a single
+    ``k``/``scale`` (weight ``None``, i.e. ``1``).
+
+    Raises
+    ------
+    ValueError
+        If `columns` hold neither.
+
+    """
+    n_components = 0
+    while f"slab_k_{n_components}" in columns:
+        n_components += 1
+    if n_components:
+        return [
+            (f"slab_probs_{i}", f"slab_k_{i}", f"slab_scale_{i}")
+            for i in range(n_components)
+        ]
+    if {"k", "scale"} <= set(columns):
+        return [(None, "k", "scale")]
+    raise ValueError("Predictions hold no Gamma parameters (k/scale or slab_k_<i>)")
+
+
+def gamma_components(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-component Gamma weights, shapes and scales of `df`, each ``(K, N)``.
+
+    Reads the ``gamma_weight_<i>``/``gamma_shape_<i>``/``gamma_scale_norm_<i>``
+    columns written by `enrich_prediction_columns` (scales in normalised units).
+    """
+    n_components = 0
+    while f"gamma_shape_{n_components}" in df.columns:
+        n_components += 1
+    if not n_components:
+        raise ValueError("No gamma_shape_<i> columns: run enrich_prediction_columns")
+
+    def stack(name: str) -> np.ndarray:
+        return np.stack(
+            [df[f"{name}_{i}"].to_numpy(dtype=float) for i in range(n_components)]
+        )
+
+    return stack("gamma_weight"), stack("gamma_shape"), stack("gamma_scale_norm")
+
+
+def gamma_mixture_sf(
+    y: np.ndarray, weights: np.ndarray, shapes: np.ndarray, scales: np.ndarray
+) -> np.ndarray:
+    """Survival function ``P(Y > y)`` of a Gamma mixture (components on axis 0)."""
+    y = np.clip(np.asarray(y, dtype=float), 0.0, None)
+    return np.clip(np.sum(weights * gammaincc(shapes, y / scales), axis=0), 0.0, 1.0)
+
+
+def gamma_mixture_logpdf(
+    y: np.ndarray, weights: np.ndarray, shapes: np.ndarray, scales: np.ndarray
+) -> np.ndarray:
+    """Log-density of a Gamma mixture (components on axis 0)."""
+    with np.errstate(divide="ignore"):
+        log_weights = np.log(weights)
+    return sp.special.logsumexp(
+        log_weights + sp.stats.gamma.logpdf(y, a=shapes, scale=scales), axis=0
+    )
 
 
 def candidate_split_dates(
@@ -265,7 +371,8 @@ def prediction_frame(
     ----------
     pred_ds : xarray.Dataset
         Predictions for the target variable (``pred[target_var]``) with
-        ``mixture_probs_0``/``mixture_probs_1``, ``k``, ``scale`` and ``std``.
+        ``mixture_probs_0``/``mixture_probs_1``, ``std`` and the Gamma
+        parameters (see `raw_gamma_columns`).
     truth_da : xarray.DataArray
         Ground truth for the target variable, in raw units.
     regime_ds : xarray.Dataset or None, default=None
@@ -289,7 +396,13 @@ def prediction_frame(
         ds, regime_aligned = xr.align(ds, regime_ds, join="inner")
         ds = ds.merge(regime_aligned)
 
-    required = ["y_true", "mixture_probs_1", "k", "scale"]
+    gamma_columns = [
+        c
+        for cols in raw_gamma_columns([str(v) for v in ds.data_vars])
+        for c in cols
+        if c
+    ]
+    required = ["y_true", "mixture_probs_1", *gamma_columns]
     rng = np.random.default_rng(seed)
     frames = []
     for t in ds["time"].values:
@@ -314,17 +427,24 @@ def enrich_prediction_columns(
 ) -> pd.DataFrame:
     """Derive melt-occurrence, Gamma and NLL columns from raw prediction columns.
 
-    DeepSensor unnormalises only ``mean``/``std``: the Gamma ``k``/``scale``
+    DeepSensor unnormalises only ``mean``/``std``: the Gamma shapes/scales
     stay in normalised units, so the truth is normalised (``y_true_norm``)
     before evaluating the Gamma density, and Gamma moments are reported both
     normalised (``*_norm``) and in raw units.
 
+    The Gamma part is a ``K``-component mixture (``K = 1`` for
+    ``"bernoulli-gamma"``, see `raw_gamma_columns`), stored per component as
+    ``gamma_weight_<i>`` (renormalised to sum to 1), ``gamma_shape_<i>`` and
+    ``gamma_scale_norm_<i>``. ``gamma_mean``/``gamma_std`` are the mixture's
+    moments, and ``gamma_shape``/``gamma_rate`` those of the single Gamma with
+    the same moments (exactly the model's Gamma when ``K = 1``).
+
     Scores use the predictive distribution censored at `melt_threshold` ``t``:
     with ``p`` the model's ``P(Y > 0)`` (``melt_prob_any``) and ``S`` the Gamma
-    survival function, the melt probability is ``P(Y > t) = p * S(t)``
+    (mixture) survival function, the melt probability is ``P(Y > t) = p * S(t)``
     (``melt_prob``), a no-melt observation (``y <= t``) scores
     ``-log(1 - p * S(t))`` and a melt observation ``-log(p) - log(gamma_pdf(y))``.
-    For ``t = 0`` this is the uncensored Bernoulli-Gamma likelihood. The Gamma
+    For ``t = 0`` this is the uncensored zero-inflated likelihood. The Gamma
     moments (``gamma_mean`` etc.) are always those of the model's uncensored Gamma.
 
     Parameters
@@ -341,8 +461,9 @@ def enrich_prediction_columns(
     Returns
     -------
     pandas.DataFrame
-        Copy of `df` with ``melt_prob_any``, ``melt_prob``, ``gamma_shape``,
-        ``gamma_scale_norm``, ``gamma_rate``, ``gamma_mean[_norm]``,
+        Copy of `df` with ``melt_prob_any``, ``melt_prob``, the per-component
+        ``gamma_weight_<i>``/``gamma_shape_<i>``/``gamma_scale_norm_<i>``,
+        ``gamma_shape``, ``gamma_rate``, ``gamma_mean[_norm]``,
         ``gamma_std[_norm]``, ``predictive_std``, ``y_true_norm``,
         ``melt_threshold_norm``, ``gamma_sf_threshold`` (``S(t)``),
         ``observed_melt``, ``target_group`` and ``nll`` (in normalised units)
@@ -352,11 +473,27 @@ def enrich_prediction_columns(
     df = df.copy()
     method = data_processor.config[target_var]["method"]
     df["melt_prob_any"] = df["mixture_probs_1"].clip(1e-7, 1 - 1e-7)
-    df["gamma_shape"] = df["k"]
-    df["gamma_scale_norm"] = df["scale"].clip(lower=1e-12)
-    df["gamma_rate"] = 1.0 / df["gamma_scale_norm"]
-    df["gamma_mean_norm"] = df["gamma_shape"] * df["gamma_scale_norm"]
-    df["gamma_std_norm"] = np.sqrt(df["gamma_shape"]) * df["gamma_scale_norm"]
+    raw_columns = raw_gamma_columns(list(df.columns))
+    raw_weights = np.stack(
+        [
+            np.ones(len(df)) if w is None else df[w].to_numpy(dtype=float)
+            for w, _, _ in raw_columns
+        ]
+    ).clip(min=0.0)
+    # Model outputs are float32: renormalise so the weights sum to exactly 1.
+    weights = raw_weights / raw_weights.sum(axis=0, keepdims=True)
+    for i, (_, shape_col, scale_col) in enumerate(raw_columns):
+        df[f"gamma_weight_{i}"] = weights[i]
+        df[f"gamma_shape_{i}"] = df[shape_col].to_numpy(dtype=float)
+        df[f"gamma_scale_norm_{i}"] = df[scale_col].clip(lower=1e-12)
+    weights, shapes, scales = gamma_components(df)
+    mean_norm = np.sum(weights * shapes * scales, axis=0)
+    second_moment = np.sum(weights * shapes * (shapes + 1) * scales**2, axis=0)
+    var_norm = np.clip(second_moment - mean_norm**2, 1e-24, None)
+    df["gamma_mean_norm"] = mean_norm
+    df["gamma_std_norm"] = np.sqrt(var_norm)
+    df["gamma_shape"] = mean_norm**2 / var_norm
+    df["gamma_rate"] = mean_norm / var_norm
     for col in ["gamma_mean", "gamma_std"]:
         df[col] = data_processor.map_array(
             df[f"{col}_norm"].to_numpy(), target_var, unnorm=True, add_offset=False
@@ -371,9 +508,8 @@ def enrich_prediction_columns(
         )[0]
     )
     df["melt_threshold_norm"] = threshold_norm
-    df["gamma_sf_threshold"] = gammaincc(
-        df["gamma_shape"].to_numpy(),
-        max(threshold_norm, 0.0) / df["gamma_scale_norm"].to_numpy(),
+    df["gamma_sf_threshold"] = gamma_mixture_sf(
+        np.full(len(df), threshold_norm), weights, shapes, scales
     )
     df["melt_prob"] = (df["melt_prob_any"] * df["gamma_sf_threshold"]).clip(
         1e-7, 1 - 1e-7
@@ -384,10 +520,11 @@ def enrich_prediction_columns(
     df["target_group"] = np.where(melt, OCCURRENCE_LABELS[1], OCCURRENCE_LABELS[0])
 
     nll = -np.log1p(-df["melt_prob"].to_numpy())
-    nll[melt] = -np.log(df.loc[melt, "melt_prob_any"]) - sp.stats.gamma.logpdf(
-        df.loc[melt, "y_true_norm"].clip(lower=1e-12),
-        a=df.loc[melt, "gamma_shape"],
-        scale=df.loc[melt, "gamma_scale_norm"],
+    nll[melt] = -np.log(df.loc[melt, "melt_prob_any"]) - gamma_mixture_logpdf(
+        df.loc[melt, "y_true_norm"].clip(lower=1e-12).to_numpy(),
+        weights[:, melt],
+        shapes[:, melt],
+        scales[:, melt],
     )
     df["nll"] = nll
     return df
@@ -399,7 +536,7 @@ def add_pit_columns(df: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
     No-melt observations (``y <= t``) sit on the censored point mass, so their
     PIT is drawn uniformly across the CDF jump ``[0, 1 - melt_prob]``; melt
     observations use the mixture CDF ``1 - p * S(y)`` above it (``p`` =
-    ``melt_prob_any``, ``S`` the Gamma survival function). ``gamma_pit`` is the
+    ``melt_prob_any``, ``S`` the Gamma (mixture) survival function). ``gamma_pit`` is the
     CDF of the Gamma truncated to ``(t, inf)``, ``1 - S(y) / S(t)``, for melt
     observations only (NaN for no-melt rows); for ``t = 0`` it is the plain
     Gamma CDF.
@@ -419,10 +556,7 @@ def add_pit_columns(df: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
     """
     df = df.copy()
     melt = df["observed_melt"].to_numpy() == 1
-    gamma_sf = gammaincc(
-        df["gamma_shape"].to_numpy(),
-        df["y_true_norm"].to_numpy().clip(min=0.0) / df["gamma_scale_norm"].to_numpy(),
-    )
+    gamma_sf = gamma_mixture_sf(df["y_true_norm"].to_numpy(), *gamma_components(df))
     sf_threshold = df["gamma_sf_threshold"].to_numpy()
     rng = np.random.default_rng(seed)
     pit = rng.uniform(size=len(df)) * (1.0 - df["melt_prob"].to_numpy())
@@ -511,7 +645,7 @@ def pit_mace(
     each PIT value ``u`` to ``z = Phi^-1(u)`` and scoring ``z`` as a residual of a
     standard-normal prediction makes its Gaussian intervals/quantiles exactly the
     intervals/quantiles of the original predictive distribution, so the result
-    is the MACE of that distribution (e.g. the Bernoulli-Gamma mixture).
+    is the MACE of that distribution (e.g. the zero-inflated Gamma mixture).
 
     Parameters
     ----------
@@ -557,8 +691,8 @@ def mace_table(
     - ``mace_gaussian``: ``uncertainty_toolbox``'s MACE on the predictive
       ``mean``/``std`` (raw units), i.e. assuming a Gaussian predictive
       distribution - comparable with Gaussian-likelihood models but
-      misspecified for the zero-inflated Bernoulli-Gamma mixture;
-    - ``mace_mixture``: MACE of the Bernoulli-Gamma mixture itself, from the
+      misspecified for the zero-inflated Gamma mixture;
+    - ``mace_mixture``: MACE of the zero-inflated Gamma mixture itself, from the
       randomized ``pit`` (see `pit_mace`);
     - ``mace_melt_gamma``: MACE of the melt-only conditional Gamma, from
       ``gamma_pit`` (melt targets only).
@@ -622,23 +756,28 @@ def default_coverage_levels() -> list[float]:
 
 def sample_marginal_ensemble(
     melt_prob: np.ndarray,
+    gamma_weight: np.ndarray,
     gamma_shape: np.ndarray,
     gamma_scale: np.ndarray,
     n_samples: int,
     rng: np.random.Generator,
     threshold: float = 0.0,
 ) -> np.ndarray:
-    """Draw an ensemble from each point's Bernoulli-Gamma marginal prediction.
+    """Draw an ensemble from each point's zero-inflated Gamma marginal prediction.
 
     Each member is ``0`` with probability ``1 - melt_prob`` and otherwise a
-    ``Gamma(gamma_shape, gamma_scale)`` draw; draws ``<= threshold`` are then
-    censored to ``0`` (see `coverage_table`). Points are sampled independently
-    (marginals only, no spatial correlation).
+    draw from the Gamma component ``i`` picked with probability
+    ``gamma_weight[i]``, ``Gamma(gamma_shape[i], gamma_scale[i])``; draws
+    ``<= threshold`` are then censored to ``0`` (see `coverage_table`). Points
+    are sampled independently (marginals only, no spatial correlation).
 
     Parameters
     ----------
-    melt_prob, gamma_shape, gamma_scale : numpy.ndarray
-        Per-point parameters, shape ``(N,)``.
+    melt_prob : numpy.ndarray
+        Per-point probability of a non-zero value, shape ``(N,)``.
+    gamma_weight, gamma_shape, gamma_scale : numpy.ndarray
+        Per-component, per-point Gamma mixture parameters, shape ``(K, N)``
+        (weights summing to 1 along axis 0).
     n_samples : int
         Ensemble members per point.
     rng : numpy.random.Generator
@@ -654,8 +793,17 @@ def sample_marginal_ensemble(
     """
     size = (len(melt_prob), n_samples)
     melt = rng.uniform(size=size) < np.asarray(melt_prob)[:, None]
+    weight = np.asarray(gamma_weight)
+    # Each member's component: the first whose cumulative weight reaches a
+    # uniform draw (clipped, in case the weights sum to just under 1).
+    cumulative = np.cumsum(weight, axis=0)[:, :, None]
+    component = np.minimum(
+        (rng.uniform(size=size)[None] > cumulative).sum(axis=0), len(weight) - 1
+    )
+    points = np.arange(len(melt_prob))[:, None]
     amount = rng.gamma(
-        np.asarray(gamma_shape)[:, None], np.asarray(gamma_scale)[:, None], size=size
+        np.asarray(gamma_shape)[component, points],
+        np.asarray(gamma_scale)[component, points],
     )
     return np.where(melt & (amount > threshold), amount, 0.0)
 
@@ -744,7 +892,7 @@ def coverage_table(
     """Per-split observed coverage of ensembles sampled from the predictions.
 
     For every point, `n_samples` members are drawn from its marginal
-    Bernoulli-Gamma prediction (normalised units, see
+    zero-inflated Gamma prediction (normalised units, see
     `sample_marginal_ensemble`) and scored against ``y_true_norm`` with
     `ensemble_coverage`. Both are censored at the melt threshold
     (``melt_threshold_norm``): members ``<= t`` and no-melt observations are set
@@ -767,8 +915,8 @@ def coverage_table(
     ----------
     diag : pandas.DataFrame
         Output of `enrich_prediction_columns`, with a ``split`` column (uses
-        ``melt_prob_any``, ``gamma_shape``, ``gamma_scale_norm``,
-        ``y_true_norm``, ``observed_melt`` and ``melt_threshold_norm``).
+        ``melt_prob_any``, the per-component ``gamma_weight_<i>``/
+        ``gamma_shape_<i>``/``gamma_scale_norm_<i>``, ``y_true_norm``, ``observed_melt`` and ``melt_threshold_norm``).
     coverage_levels : Sequence[float] or None, default=None
         Nominal levels; None uses `default_coverage_levels`.
     n_samples : int, default=100
@@ -801,8 +949,7 @@ def coverage_table(
             chunk = split_df.iloc[start : start + chunk_size]
             samples = sample_marginal_ensemble(
                 chunk["melt_prob_any"].to_numpy(),
-                chunk["gamma_shape"].to_numpy(),
-                chunk["gamma_scale_norm"].to_numpy(),
+                *gamma_components(chunk),
                 n_samples,
                 rng,
                 threshold=threshold,
@@ -1221,15 +1368,33 @@ def build_tasks(
     lsm: xr.DataArray,
     n_obs: int,
     seed: int,
+    station_locs: np.ndarray | None = None,
 ) -> list[Task]:
     """Build one task per date with the same context sampling as ``inference.py``.
 
+    ``"no-obs"`` gives no target-variable context, ``"random-land"`` `n_obs`
+    random land points per date, and ``"station"`` the station network
+    (`station_locs`, normalised coordinates of shape ``(2, N)``), as
+    ``placement.py`` uses for the existing network.
+
     Raises
     ------
+    ValueError
+        If `val_set` is ``"station"`` and `station_locs` is None.
     NotImplementedError
-        If `val_set` is not ``"no-obs"`` or ``"random-land"``.
+        If `val_set` is not ``"no-obs"``, ``"random-land"`` or ``"station"``.
 
     """
+    if val_set == "station":
+        if station_locs is None:
+            raise ValueError("val_set='station' needs `station_locs`.")
+        return task_loader(
+            dates,
+            context_sampling=context_sampling_with_delta(
+                station_locs, delta_factor_context
+            ),
+            target_sampling="all",
+        )
     if val_set == "no-obs":
         return task_loader(
             dates,
@@ -1253,13 +1418,13 @@ def build_tasks(
         ]
     raise NotImplementedError(
         f"inference.val_set={val_set!r} is not supported for diagnostics; "
-        "use 'no-obs' or 'random-land'."
+        "use 'no-obs', 'random-land' or 'station'."
     )
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="inference")
 def main(config: DictConfig) -> None:
-    """Compute Bernoulli-Gamma (melt occurrence + amount) diagnostics for a model.
+    """Compute zero-inflated Gamma (melt occurrence + amount) diagnostics for a model.
 
     Uses ``config.inference`` (``run_ref``, ``weights_filename``, ``val_set``,
     ``n_obs``, ``date_split``, ``every``, ``seed``, ``output_dir``) exactly as
@@ -1269,8 +1434,8 @@ def main(config: DictConfig) -> None:
     Raises
     ------
     ValueError
-        If the data source is unknown or the model likelihood is not
-        ``"bernoulli-gamma"``.
+        If the data source is unknown or the model likelihood is not one of
+        `SUPPORTED_LIKELIHOODS`.
 
     """
     inference_config = config.inference
@@ -1360,15 +1525,27 @@ def main(config: DictConfig) -> None:
         os.path.join(files_path, weights_fn),
     )
     likelihood = model.config["likelihood"]
-    if likelihood != "bernoulli-gamma":
-        raise ValueError(
-            f"Diagnostics need a 'bernoulli-gamma' model, got {likelihood!r}"
-        )
+    pred_params = prediction_params(likelihood, model.config.get("mixture_components"))
+    logger.info("Likelihood: %s", likelihood)
 
     if context_delta_t is None:
         delta_factor_context = [1] * len(config["data"]["context_var_IDs"])
     else:
         delta_factor_context = [len(group) for group in context_delta_t]
+
+    station_locs = None
+    if inference_config.val_set == "station":
+        raw_station_locs = du.station_grid_locations(
+            config["data"]["station_locations_file"],
+            lsm,
+            source,
+            data_path=config["data"]["data_path"],
+            raw_ds=raw_ds,
+        )
+        station_locs = data_processor.map_coord_array(
+            raw_station_locs.to_numpy().transpose()
+        )
+        logger.info("Station context: %d stations", len(raw_station_locs))
 
     # Predict
     tasks = build_tasks(
@@ -1380,10 +1557,10 @@ def main(config: DictConfig) -> None:
         lsm,
         inference_config.n_obs,
         inference_config.seed,
+        station_locs,
     )
     logger.info("Starting prediction of %d tasks", len(tasks))
-    # A fresh list: deepsensor's Model.predict mutates pred_params in place.
-    pred = model.predict(tasks, X_t=raw_ds, X_t_mask=lsm, pred_params=list(PRED_PARAMS))
+    pred = model.predict(tasks, X_t=raw_ds, X_t_mask=lsm, pred_params=pred_params)
     logger.info("Done")
 
     regime_vars = diag_config["regime_vars"]
