@@ -1,6 +1,6 @@
 defaults:
   - experiment: hirham5zarr
-  - paths: spark.local
+  - paths: jasmin
   - override hydra/job_logging: ds_greenland
   - _self_
 
