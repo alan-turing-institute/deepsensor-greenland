@@ -25,6 +25,7 @@ from ds_greenland.utils.config import to_plain
 from ds_greenland.utils.data import (
     context_sampling_with_delta,
     sample_dates_by_year_chunks,
+    seasonal_doy_weights,
 )
 from ds_greenland.utils.metrics import compute_grid_metrics
 from ds_greenland.utils.placement_files import placement_map_file, placement_run_fields
@@ -179,13 +180,7 @@ def main(config: DictConfig) -> None:
     if temporal_sampling_method == "seasonal":
         # source: https://github.com/eschlager/MeltEmulation/tree/main
         # temporal sub-sampling of training data
-        doy = np.arange(1, 367)  # days 1 to 366
-        mu = 205  # 24th of July ~ peak of melt season
-        sigma = 60
-        # min_weight_doy = 0.0
-        gauss_weights = np.exp(-0.5 * ((doy - mu) / sigma) ** 2)
-        # weights = min_weight_doy + (1 - min_weight_doy) * gauss_weights
-        weights_doy = gauss_weights / gauss_weights.sum()
+        weights_doy = seasonal_doy_weights()
 
         n_samples_per_year = temporal_sampling_every
 
