@@ -564,6 +564,138 @@ class TestBuildTasks:
                 self.FakeTaskLoader(), ["d"], "station", [1], None, None, 0, 0
             )
 
+    @pytest.mark.parametrize("val_set", ["mixed-obs", "mixed_obs"])
+    def test_mixed_obs_context(self, val_set):
+        xr = pytest.importorskip("xarray")
+
+        class FakeDataProcessor:
+            def map_coord_array(self, locs):
+                return locs
+
+        lsm = xr.DataArray(
+            np.ones((4, 5)),
+            coords={"lat": np.arange(4.0), "lon": np.arange(10.0, 15.0)},
+            dims=("lat", "lon"),
+        )
+        stations = pd.DataFrame({"lat": [100.0, 101.0, 102.0], "lon": [200.0] * 3})
+        tasks = cal.build_tasks(
+            self.FakeTaskLoader(),
+            ["d1", "d2"],
+            val_set,
+            [2, 1],
+            FakeDataProcessor(),
+            lsm,
+            10,
+            0,
+            raw_station_locs=stations,
+            frac_stn=0.2,
+        )
+        assert len(tasks) == 2
+        for task in tasks:
+            sampling = task["context_sampling"]
+            locs = sampling[0]
+            assert sampling[1] is locs
+            assert sampling[2:] == ["all", "all"]
+            assert locs.shape == (2, 10)
+            # 2 stations first, then 8 land points
+            assert set(locs[0, :2]) <= {100.0, 101.0, 102.0}
+            assert np.all(locs[0, 2:] < 4)
+        # each date gets its own draw
+        assert not np.array_equal(
+            tasks[0]["context_sampling"][0], tasks[1]["context_sampling"][0]
+        )
+
+    def test_mixed_obs_min_max_obs(self):
+        xr = pytest.importorskip("xarray")
+
+        class FakeDataProcessor:
+            def map_coord_array(self, locs):
+                return locs
+
+        lsm = xr.DataArray(
+            np.ones((4, 5)),
+            coords={"lat": np.arange(4.0), "lon": np.arange(10.0, 15.0)},
+            dims=("lat", "lon"),
+        )
+        stations = pd.DataFrame({"lat": np.arange(10.0), "lon": np.zeros(10)})
+        kwargs = {
+            "raw_station_locs": stations,
+            "frac_stn": 0.1,
+            "min_obs": 20,
+            "max_obs": 60,
+        }
+        args = (["d"] * 30, "mixed-obs", [1], FakeDataProcessor(), lsm, 0, 7)
+        tasks = cal.build_tasks(self.FakeTaskLoader(), *args, **kwargs)
+        sizes = [t["context_sampling"][0].shape[1] for t in tasks]
+        assert min(sizes) >= 20
+        assert max(sizes) < 60
+        assert len(set(sizes)) > 1
+        rng = np.random.default_rng(7)
+        assert sizes == [int(rng.integers(20, 60)) for _ in range(30)]
+        again = cal.build_tasks(self.FakeTaskLoader(), *args, **kwargs)
+        assert [t["context_sampling"][0].shape[1] for t in again] == sizes
+
+    @pytest.mark.parametrize(
+        ("min_obs", "max_obs", "match"),
+        [(10, None, "both"), (None, 10, "both"), (10, 10, "less than")],
+    )
+    def test_mixed_obs_bad_min_max(self, min_obs, max_obs, match):
+        stations = pd.DataFrame({"lat": [0.0], "lon": [0.0]})
+        with pytest.raises(ValueError, match=match):
+            cal.build_tasks(
+                self.FakeTaskLoader(),
+                ["d"],
+                "mixed-obs",
+                [1],
+                None,
+                None,
+                0,
+                0,
+                raw_station_locs=stations,
+                min_obs=min_obs,
+                max_obs=max_obs,
+            )
+
+    def test_n_obs_optional_with_min_max(self):
+        stations = pd.DataFrame({"lat": [0.0], "lon": [0.0]})
+        with pytest.raises(ValueError, match="needs `n_obs`"):
+            cal.build_tasks(
+                self.FakeTaskLoader(),
+                ["d"],
+                "mixed-obs",
+                [1],
+                None,
+                None,
+                None,
+                0,
+                raw_station_locs=stations,
+            )
+        with pytest.raises(ValueError, match="needs `n_obs`"):
+            cal.build_tasks(
+                self.FakeTaskLoader(), ["d"], "random-land", [1], None, None, None, 0
+            )
+
+    def test_mixed_obs_needs_stations(self):
+        with pytest.raises(ValueError, match="raw_station_locs"):
+            cal.build_tasks(
+                self.FakeTaskLoader(), ["d"], "mixed-obs", [1], None, None, 10, 0
+            )
+
+    def test_mixed_obs_too_few_stations(self):
+        stations = pd.DataFrame({"lat": [0.0], "lon": [0.0]})
+        with pytest.raises(ValueError, match="only 1 are available"):
+            cal.build_tasks(
+                self.FakeTaskLoader(),
+                ["d"],
+                "mixed-obs",
+                [1],
+                None,
+                None,
+                30,
+                0,
+                raw_station_locs=stations,
+            )
+
     def test_unknown_val_set(self):
         with pytest.raises(NotImplementedError, match="station"):
             cal.build_tasks(self.FakeTaskLoader(), ["d"], "grid", [1], None, None, 0, 0)

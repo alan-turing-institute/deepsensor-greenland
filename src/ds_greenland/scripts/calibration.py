@@ -1366,23 +1366,41 @@ def build_tasks(
     delta_factor_context: list[int],
     data_processor: DataProcessor,
     lsm: xr.DataArray,
-    n_obs: int,
+    n_obs: int | None,
     seed: int,
     station_locs: np.ndarray | None = None,
+    raw_station_locs: pd.DataFrame | None = None,
+    frac_stn: float = 0.1,
+    min_obs: int | None = None,
+    max_obs: int | None = None,
 ) -> list[Task]:
     """Build one task per date with the same context sampling as ``inference.py``.
 
     ``"no-obs"`` gives no target-variable context, ``"random-land"`` `n_obs`
     random land points per date, and ``"station"`` the station network
     (`station_locs`, normalised coordinates of shape ``(2, N)``), as
-    ``placement.py`` uses for the existing network.
+    ``placement.py`` uses for the existing network. ``"mixed-obs"`` (or
+    ``"mixed_obs"``) mixes the two as ``interpolation.py``'s
+    ``train_sampling: mixed_obs`` does (`utils.data.mixed_sampling_strategy`):
+    per date, ``round(frac_stn * n_obs)`` stations drawn from
+    `raw_station_locs` (loader ``lat``/``lon`` columns, not normalised) plus
+    the rest of `n_obs` at random land points. If `min_obs` and `max_obs`
+    are both given, `n_obs` is instead drawn per date as
+    ``rng.integers(min_obs, max_obs)`` (`max_obs` exclusive, `rng` seeded
+    with `seed`), as ``TaskStreamDataset`` does for the training tasks
+    (``dataloader.train_sampling_min``/``train_sampling_max``).
 
     Raises
     ------
     ValueError
-        If `val_set` is ``"station"`` and `station_locs` is None.
+        If `val_set` is ``"station"`` and `station_locs` is None, or
+        ``"mixed-obs"`` and `raw_station_locs` is None or has fewer stations
+        than the mix can ask for, or only one of `min_obs`/`max_obs` is
+        given, or ``min_obs >= max_obs``, or `n_obs` is None where it is
+        needed (``"random-land"``, or ``"mixed-obs"`` without `min_obs`/`max_obs`).
     NotImplementedError
-        If `val_set` is not ``"no-obs"``, ``"random-land"`` or ``"station"``.
+        If `val_set` is not ``"no-obs"``, ``"random-land"``, ``"mixed-obs"``
+        or ``"station"``.
 
     """
     if val_set == "station":
@@ -1402,6 +1420,8 @@ def build_tasks(
             target_sampling="all",
         )
     if val_set == "random-land":
+        if n_obs is None:
+            raise ValueError("val_set='random-land' needs `n_obs`.")
         return [
             task_loader(
                 date,
@@ -1416,9 +1436,55 @@ def build_tasks(
             )
             for i, date in enumerate(dates)
         ]
+    if val_set in ("mixed-obs", "mixed_obs"):
+        if raw_station_locs is None:
+            raise ValueError(f"val_set={val_set!r} needs `raw_station_locs`.")
+        if (min_obs is None) != (max_obs is None):
+            raise ValueError("Give both `min_obs` and `max_obs`, or neither.")
+        if min_obs is not None and max_obs is not None:
+            if min_obs >= max_obs:
+                raise ValueError(
+                    f"`min_obs` ({min_obs}) must be less than `max_obs` ({max_obs})."
+                )
+            rng = np.random.default_rng(seed)
+            n_obs_per_date = [int(rng.integers(min_obs, max_obs)) for _ in dates]
+        else:
+            if n_obs is None:
+                raise ValueError(
+                    f"val_set={val_set!r} needs `n_obs`, or `min_obs` and `max_obs`."
+                )
+            n_obs_per_date = [n_obs] * len(dates)
+        largest = max(n_obs_per_date, default=0)
+        n_stn = round(frac_stn * largest)
+        if n_stn > len(raw_station_locs):
+            raise ValueError(
+                f"val_set={val_set!r} asks for up to {n_stn} stations "
+                f"(frac_stn={frac_stn} of n_obs={largest}) but only "
+                f"{len(raw_station_locs)} are available."
+            )
+        return [
+            task_loader(
+                date,
+                context_sampling=context_sampling_with_delta(
+                    data_processor.map_coord_array(
+                        du.mixed_sampling_strategy(
+                            raw_station_locs,
+                            n_date,
+                            frac_stn=frac_stn,
+                            lsm=lsm,
+                            seed=(seed, i),
+                        )
+                    ),
+                    delta_factor_context,
+                ),
+                target_sampling="all",
+                datewise_deterministic=True,
+            )
+            for i, (date, n_date) in enumerate(zip(dates, n_obs_per_date, strict=True))
+        ]
     raise NotImplementedError(
         f"inference.val_set={val_set!r} is not supported for diagnostics; "
-        "use 'no-obs', 'random-land' or 'station'."
+        "use 'no-obs', 'random-land', 'mixed-obs' or 'station'."
     )
 
 
@@ -1534,7 +1600,12 @@ def main(config: DictConfig) -> None:
         delta_factor_context = [len(group) for group in context_delta_t]
 
     station_locs = None
-    if inference_config.val_set == "station":
+    raw_station_locs = None
+    frac_stn = float(inference_config.get("frac_stn", 0.1))
+    min_obs = inference_config.get("min_obs")
+    max_obs = inference_config.get("max_obs")
+    n_obs = inference_config.get("n_obs")
+    if inference_config.val_set in ("station", "mixed-obs", "mixed_obs"):
         raw_station_locs = du.station_grid_locations(
             config["data"]["station_locations_file"],
             lsm,
@@ -1545,7 +1616,15 @@ def main(config: DictConfig) -> None:
         station_locs = data_processor.map_coord_array(
             raw_station_locs.to_numpy().transpose()
         )
-        logger.info("Station context: %d stations", len(raw_station_locs))
+        logger.info("Station locations: %d stations", len(raw_station_locs))
+        if inference_config.val_set != "station":
+            logger.info(
+                "Mixed context: %s points per date, %.0f%% from stations",
+                f"{min_obs}-{max_obs} (max exclusive)"
+                if min_obs is not None
+                else n_obs,
+                100 * frac_stn,
+            )
 
     # Predict
     tasks = build_tasks(
@@ -1555,9 +1634,13 @@ def main(config: DictConfig) -> None:
         delta_factor_context,
         data_processor,
         lsm,
-        inference_config.n_obs,
+        n_obs,
         inference_config.seed,
         station_locs,
+        raw_station_locs,
+        frac_stn,
+        min_obs,
+        max_obs,
     )
     logger.info("Starting prediction of %d tasks", len(tasks))
     pred = model.predict(tasks, X_t=raw_ds, X_t_mask=lsm, pred_params=pred_params)

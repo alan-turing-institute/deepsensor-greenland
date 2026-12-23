@@ -1,0 +1,35 @@
+defaults:
+  - experiment: hirham5zarr
+  - paths: spark.local
+  - override hydra/job_logging: ds_greenland
+  - _self_
+
+hydra:
+  job:
+    chdir: false
+
+inference:
+  # Context given to the model for each date (scripts/calibration.py's `build_tasks`):
+  #   "no-obs"      no target-variable context (only the gridded covariates).
+  #   "random-land" `n_obs` random land points per date (needs `n_obs`).
+  #   "station"     the existing station network from `data.station_locations_file`,
+  #                 snapped to the grid, as placement.py uses (no other keys needed).
+  #   "mixed-obs"   like training's `train_sampling: mixed_obs`: per date, a fraction
+  #                 `frac_stn` of the points drawn from the stations and the rest at
+  #                 random land points. The number of points per date is drawn from
+  #                 [`min_obs`, `max_obs`) if both are set (as the training tasks do),
+  #                 otherwise it is a fixed `n_obs`. "mixed_obs" is accepted too.
+  # Sampling is seeded with `seed`, so reruns use the same context.
+  val_set: "mixed-obs"
+  # n_obs: 340   # points per date: "random-land", or "mixed-obs" without min/max_obs
+  min_obs: 100   # "mixed-obs" only: hirham5's dataloader.train_sampling_min
+  max_obs: 340   # "mixed-obs" only, exclusive: hirham5's dataloader.train_sampling_max
+  frac_stn: 0.1  # "mixed-obs" only, optional (default 0.1, as in training); the
+                 # stations needed, round(frac_stn * max), must not exceed those available
+  run_ref: "acoca/giant-sp/4flbw8xy"
+  weights_filename: "best-weights-stnval.pt"
+  date_split: "test"
+  every: 1
+  seed: 321
+  plot: false
+  output_dir: "outputs"
