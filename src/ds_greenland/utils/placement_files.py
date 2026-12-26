@@ -63,6 +63,43 @@ def placement_run_suffix(
     )
 
 
+def placement_checkpoint_dir(
+    savedir: str,
+    acq_fn: str,
+    seed: int,
+    temporal_sampling_method: str,
+    temporal_sampling_every: int,
+    search_resolution: int,
+    weights: str,
+) -> str:
+    """Directory for one ``placement.py`` search's per-iteration checkpoints.
+
+    Named like `placement_run_suffix` but without ``n_new``, so a search can
+    be resumed with a larger ``n_new`` to extend it (greedy's first ``k``
+    placements don't depend on how many come after them).
+
+    Parameters
+    ----------
+    savedir : str
+        The acquisition function's output folder,
+        ``<output>/placement/<acq_fn>``.
+    acq_fn, seed, temporal_sampling_method, temporal_sampling_every, \
+search_resolution, weights
+        As for `placement_run_suffix`.
+
+    Returns
+    -------
+    str
+        ``<savedir>/checkpoints/<acq_fn>_seed<seed>_s<method>_e<every>_sr<resolution>_<weights>``.
+
+    """
+    name = (
+        f"{acq_fn}_seed{seed}_s{temporal_sampling_method}"
+        f"_e{temporal_sampling_every}_sr{search_resolution}_{weights}"
+    )
+    return os.path.join(savedir, "checkpoints", name)
+
+
 def placement_run_parameters(placement_file: str) -> str:
     """Get a placement run's parameters from one of its output files' names.
 

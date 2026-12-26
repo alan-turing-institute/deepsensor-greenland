@@ -24,3 +24,4 @@ placement:
   search_resolution: 18
   min_land: 0.25
   output_dir: "outputs"
+  checkpoint: true # save each greedy iteration (sequential acq fns) and resume from them on a rerun

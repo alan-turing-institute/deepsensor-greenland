@@ -154,7 +154,15 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   target mask both come from `land_data_mask`: the land-sea mask coarsened by
   `search_resolution` / `pred_resolution` (0 = full resolution; land fraction > `min_land`),
   minus cells whose centre pixel has no target data. On HIRHAM5 ice-free land has no melt data,
-  so a sensor there observes nothing and a target there has no truth.
+  so a sensor there observes nothing and a target there has no truth. It runs the search as `utils/greedy.py`'s
+  `ResumableGreedyAlgorithm`, which (with `placement.checkpoint`, on by default) saves every
+  greedy iteration of a sequential acquisition function to `<acq_fn>/checkpoints/<name>/`
+  (`placement_checkpoint_dir`: the run suffix without `n_new`) and, on a rerun, replays the
+  saved iterations instead of searching them again — so an interrupted search resumes, and a
+  larger `n_new` extends an earlier one. It only overrides `_single_greedy_iteration`, so
+  infill values still come from the original tasks and a resumed search matches an
+  uninterrupted one. A checkpoint from a different search (model run, dates, grid, ...) raises
+  rather than being reused.
 - **`placement_eval.py`**: loads a trained model from a W&B run plus a `placement.py` output CSV
   (`newplace_file`), then adds the proposed placements one at a time to the existing stations as
   context, predicting over the full grid at each step and recording RMSE/MAE/mean std
