@@ -161,7 +161,7 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
   saved iterations instead of searching them again — so an interrupted search resumes, and a
   larger `n_new` extends an earlier one. It only overrides `_single_greedy_iteration`, so
   infill values still come from the original tasks and a resumed search matches an
-  uninterrupted one. A checkpoint from a different search (model run, dates, grid, ...) raises
+  uninterrupted one. A checkpoint from a different search (model run, dates, grid, masks, ...) raises
   rather than being reused.
 - **`placement_eval.py`**: loads a trained model from a W&B run plus a `placement.py` output CSV
   (`newplace_file`), then adds the proposed placements one at a time to the existing stations as

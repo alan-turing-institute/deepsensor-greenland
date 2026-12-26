@@ -1,5 +1,6 @@
 """Main script for placement experiments using a trained ConvNP model."""
 
+import hashlib
 import logging
 import os
 
@@ -114,6 +115,26 @@ def land_data_mask(
         target.name,
     )
     return coarse.where(keep, other=0)
+
+
+def mask_fingerprint(mask: xr.DataArray) -> str:
+    """Short hash of which cells a mask selects.
+
+    Lets a saved greedy iteration be rejected when the search or target mask
+    has changed, which the grid's coordinates alone don't show.
+
+    Parameters
+    ----------
+    mask : xarray.DataArray
+        Mask whose non-zero cells are selected.
+
+    Returns
+    -------
+    str
+        First 16 hex digits of the SHA-256 of the boolean mask.
+
+    """
+    return hashlib.sha256(mask.astype(bool).values.tobytes()).hexdigest()[:16]
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="placement")
@@ -514,6 +535,8 @@ def main(config: DictConfig) -> None:
         "pred_resolution": pred_resolution,
         "min_land": min_land,
         "search_mask_file": search_mask_file,
+        "search_mask": mask_fingerprint(search_mask),
+        "target_mask": mask_fingerprint(target_mask),
         "diff": bool(greedy_call_args.get("diff", False)),
     }
 

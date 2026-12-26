@@ -1,7 +1,7 @@
 import numpy as np
 import xarray as xr
 
-from ds_greenland.scripts.placement import land_data_mask
+from ds_greenland.scripts.placement import land_data_mask, mask_fingerprint
 
 
 def grid(values, name=None):
@@ -53,3 +53,16 @@ class TestLandDataMask:
         assert mask.sel(lat=0, lon=0).item() == 0
         assert mask.sel(lat=2, lon=3).item() == 0
         assert int((mask > 0).sum()) == 14
+
+
+class TestMaskFingerprint:
+    def test_depends_only_on_selected_cells(self):
+        mask = np.ones((4, 4))
+        fraction = mask * 0.5  # same cells, different land fractions
+        assert mask_fingerprint(grid(mask)) == mask_fingerprint(grid(fraction))
+
+    def test_changes_when_a_cell_is_dropped(self):
+        mask = np.ones((4, 4))
+        dropped = mask.copy()
+        dropped[2, 3] = 0
+        assert mask_fingerprint(grid(mask)) != mask_fingerprint(grid(dropped))
