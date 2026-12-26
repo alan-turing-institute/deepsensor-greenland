@@ -29,7 +29,7 @@ class _CountingMeanStddev(MeanStddev):
 
 @pytest.fixture(scope="module")
 def setup(tiny_dp_and_task_loader):
-    """A tiny untrained ConvNP, its search/target grid and two tasks."""
+    """Build a tiny untrained ConvNP, its search/target grid and two tasks."""
     data_processor, task_loader, dates = tiny_dp_and_task_loader
     model = ConvNP(data_processor, task_loader, unet_channels=(4, 4), verbose=False)
     grid = xr.DataArray(
@@ -81,7 +81,7 @@ class TestResumableGreedyAlgorithm:
         assert all(os.path.exists(checkpoint_file(str(tmp_path), i)) for i in range(3))
 
     def test_resumes_after_interruption(self, setup, tmp_path):
-        model, grid, tasks = setup
+        model, _grid, tasks = setup
         uninterrupted = _run(setup, 3)
 
         # Each iteration scores 2 tasks x 25 search points; fail mid-iteration 2.
