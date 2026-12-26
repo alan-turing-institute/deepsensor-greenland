@@ -150,7 +150,11 @@ W&B code (resume, `wandb.watch`, checkpoint saves, metric/map logging) stays in 
 - **`placement.py`**: loads a trained model from a W&B run, then runs DeepSensor's
   `GreedyAlgorithm` with a chosen acquisition function (`ContextDist`, `Stddev`,
   `MeanMarginalEntropy`, `OracleRMSE`, ...) to propose new sensor locations, saving results and a
-  summary plot per acquisition function.
+  summary plot per acquisition function. Its search grid (without a `search_mask_file`) and
+  target mask both come from `land_data_mask`: the land-sea mask coarsened by
+  `search_resolution` / `pred_resolution` (0 = full resolution; land fraction > `min_land`),
+  minus cells whose centre pixel has no target data. On HIRHAM5 ice-free land has no melt data,
+  so a sensor there observes nothing and a target there has no truth.
 - **`placement_eval.py`**: loads a trained model from a W&B run plus a `placement.py` output CSV
   (`newplace_file`), then adds the proposed placements one at a time to the existing stations as
   context, predicting over the full grid at each step and recording RMSE/MAE/mean std

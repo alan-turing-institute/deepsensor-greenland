@@ -49,6 +49,70 @@ from ds_greenland.utils.wandb_utils import (
 logger = logging.getLogger(__name__)
 
 
+def land_data_mask(
+    lsm: xr.DataArray,
+    target: xr.DataArray,
+    coarsen_factor: int,
+    min_land: float,
+    label: str = "Search grid",
+) -> xr.DataArray:
+    """Coarsened land cells whose centre has data for the target variable.
+
+    Builds both placement grids. The land-sea mask is coarsened by
+    `coarsen_factor` (1 keeps full resolution) and a cell kept when its land
+    fraction exceeds `min_land`. A cell is also dropped when the full-resolution
+    pixel nearest its centre coordinate (the mean of its pixels' coordinates) has
+    no value of `target` on any date, e.g. ice-free land on HIRHAM5, which has
+    melt data only on the ice sheet. For the search grid, a new sensor goes at
+    that centre and would observe nothing there (DeepSensor masks missing context
+    values); for the target grid, the acquisition functions would average
+    predicted uncertainty over cells that have no truth to evaluate against.
+
+    Parameters
+    ----------
+    lsm : xarray.DataArray
+        Land-sea mask (land fraction, ``lat``/``lon``) at full resolution.
+    target : xarray.DataArray
+        Raw target variable on the same grid, with ``lat``/``lon`` and any other
+        dimensions (e.g. ``time``).
+    coarsen_factor : int
+        Pixels per search cell along each axis.
+    min_land : float
+        Minimum land fraction of a cell.
+    label : str, default="Search grid"
+        Which grid this is, for the log message.
+
+    Returns
+    -------
+    xarray.DataArray
+        The coarsened land fraction where the cell is kept, else 0.
+
+    """
+    # xarray-stubs does not expose reduction methods (e.g. `.mean()`) on
+    # DataArrayCoarsen, though they exist at runtime.
+    coarse = lsm.coarsen(
+        {"lat": coarsen_factor, "lon": coarsen_factor}, boundary="trim"
+    ).mean()  # type: ignore[attr-defined]
+    other_dims = [d for d in target.dims if d not in ("lat", "lon")]
+    has_data = target.notnull().any(other_dims) if other_dims else target.notnull()
+    centre = has_data.sel(
+        lat=coarse["lat"].values, lon=coarse["lon"].values, method="nearest"
+    )
+    # sel(method="nearest") labels the result with has_data's (pixel) coords;
+    # relabel with the coarse cells' centre coords so it aligns with `coarse`.
+    centre = centre.assign_coords(lat=coarse["lat"].values, lon=coarse["lon"].values)
+    land = coarse > min_land
+    keep = land & centre
+    logger.info(
+        "%s: %d cells (%d land cells with no %s data at their centre excluded)",
+        label,
+        int(keep.sum()),
+        int((land & ~centre).sum()),
+        target.name,
+    )
+    return coarse.where(keep, other=0)
+
+
 @hydra.main(version_base=None, config_path="../configs", config_name="placement")
 def main(config: DictConfig) -> None:
     """Run a greedy active-learning search for new station placements.
@@ -90,12 +154,14 @@ def main(config: DictConfig) -> None:
             the native model grid.
         search_mask_file : str
             Optional path to a pre-computed search-space mask; if empty, a
-            default mask is derived from the land-sea mask.
+            default mask is derived from the land-sea mask, keeping only cells
+            whose centre has target data (see `land_data_mask`).
         search_resolution : int
             Coarsening factor used to build the default search-space mask.
         min_land : float
             Minimum land fraction for a grid cell to be included in the
-            target/search masks.
+            target/search masks; both also need target data at the cell's
+            centre (see `land_data_mask`).
 
     Returns
     -------
@@ -228,16 +294,18 @@ def main(config: DictConfig) -> None:
     # Define target grid and gridbox weights
     if pred_resolution == 0:
         target_grid = raw_ds
-        target_mask = lsm.where(lsm > min_land, other=0)
+        target_mask = land_data_mask(
+            lsm, raw_ds[target_var], 1, min_land, label="Target grid"
+        )
     else:
-        lsm = data_loader.load_aux_ds(resolution="bedmachine")
         coarsen_factor = int(pred_resolution / 1.0)
-        # xarray-stubs does not expose reduction methods (e.g. `.mean()`) on
-        # DataArrayCoarsen, though they exist at runtime.
+        target_mask = land_data_mask(
+            lsm, raw_ds[target_var], coarsen_factor, min_land, label="Target grid"
+        )
+        # The coarse grid itself (all cells; the mask selects the targets).
         target_grid = lsm.coarsen(
             {"lat": coarsen_factor, "lon": coarsen_factor}, boundary="trim"
         ).mean()  # type: ignore[attr-defined]
-        target_mask = target_grid.where(target_grid > min_land, other=0)
 
     stn_file = config["data"]["station_locations_file"]
     stn_locs_df = pd.read_csv(stn_file)[
@@ -335,13 +403,8 @@ def main(config: DictConfig) -> None:
     if search_mask_file == "":
         coarsen_factor = int(search_resolution / 1.0)
         lsm = data_loader.load_aux_ds(resolution="bedmachine")
-        # xarray-stubs does not expose reduction methods (e.g. `.mean()`) on
-        # DataArrayCoarsen, though they exist at runtime.
-        aux_raw_ds = lsm.coarsen(
-            {"lat": coarsen_factor, "lon": coarsen_factor}, boundary="trim"
-        ).mean()  # type: ignore[attr-defined]
-        search_mask = aux_raw_ds.where(
-            aux_raw_ds > min_land, other=0
+        search_mask = land_data_mask(
+            lsm, raw_ds[target_var], coarsen_factor, min_land, label="Search grid"
         )  # search where True
         search_grid_is_default = True
     else:
